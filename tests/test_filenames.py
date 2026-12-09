@@ -64,3 +64,15 @@ def test_full_path_is_accepted():
 def test_other_names_are_rejected(name):
     with pytest.raises(ValueError):
         parse_filename(name)
+
+
+def test_noaa_name_parses():
+    # Our own name for a field s3fetch cut out of a GFS file (Phase 2a).
+    f = parse_filename("20261208T12Z_NOAA_GFS_UGRD_AGL-10m_LatLon0.25_PT006H.grib2")
+    assert (f.producer, f.model, f.variable, f.level, f.lead_hours) == ("NOAA", "GFS", "UGRD", "AGL-10m", 6)
+    assert f.run_time == datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+
+
+def test_unknown_producer_is_rejected():
+    with pytest.raises(ValueError):
+        parse_filename("20261208T12Z_ECMWF_IFS_UGRD_AGL-10m_LatLon0.25_PT006H.grib2")

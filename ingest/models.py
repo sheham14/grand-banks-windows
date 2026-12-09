@@ -35,6 +35,10 @@ class Variable:
 
     name: str   # as in the filename, e.g. "UGRD"
     level: str  # as in the filename, e.g. "AGL-10m"
+    # S3 models only: the field and level as NOAA's index (.idx) file
+    # writes them, e.g. "UGRD:10 m above ground". The fetcher picks the
+    # message whose index line has EXACTLY this text; see ingest/s3fetch.py.
+    index: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,12 +51,15 @@ class ModelConfig:
 
     name: str                       # e.g. "HRDPS"
     description: str                # e.g. "High Resolution Deterministic Prediction System ..."
+    producer: str                   # "MSC" or "NOAA", as in the filename
     run_hours: tuple[int, ...]      # e.g. (0, 6, 12, 18)
     lead_hours: tuple[int, ...]     # every lead hour, e.g. (0, 1, ..., 48)
     grid: str                       # e.g. "RLatLon0.0225"
     variables: tuple[Variable, ...]
-    folder: Path                    # where sr3 saves this model's files
-    datamart_path: str              # URL path template, used by the fallback
+    folder: Path                    # where this model's files are saved (by sr3 or s3fetch)
+    # Where the files come from: exactly one of these two is set.
+    datamart_path: str | None       # ECCC: URL path template, used by the fallback
+    s3_url: str | None              # NOAA on AWS: URL template of one lead hour's file
     late_after: timedelta           # run time + this, not complete -> "late"
     give_up_after: timedelta        # run time + this, not complete -> "incomplete"
     backfill: timedelta             # how far back the fallback fills gaps
@@ -89,21 +96,30 @@ def load_models(path: Path = DEFAULT_CONFIG) -> dict[str, ModelConfig]:
         if timedelta(days=m["keep_raw_days"]) <= timedelta(hours=m["backfill_hours"]):
             raise ValueError(f"{name}: keep_raw_days must be longer than backfill_hours")
 
+        # One source per model: ECCC files come by sr3 (with the Datamart
+        # fallback); NOAA's come from AWS by ingest/s3fetch.py.
+        if ("datamart_path" in m) == ("s3_url" in m):
+            raise ValueError(f"{name}: needs exactly one of datamart_path and s3_url")
+        if "s3_url" in m and not all("index" in v for v in m["variables"]):
+            raise ValueError(f"{name}: every variable of an S3 model needs its 'index' text")
+
         models[name] = ModelConfig(
             name=name,
             # Shown on the meteogram page (api/main.py).
             description=m["description"],
+            producer=m["producer"],
             run_hours=tuple(m["run_hours"]),
             # range() stops BEFORE its end value, so "last + 1" is what
             # makes hour 48 included. Without it we'd get 48 hours, not 49:
             # the fencepost error, and every run would look 4 files short.
             lead_hours=tuple(range(lead["first"], lead["last"] + 1, lead["step"])),
             grid=m["grid"],
-            variables=tuple(Variable(v["name"], v["level"]) for v in m["variables"]),
+            variables=tuple(Variable(v["name"], v["level"], v.get("index")) for v in m["variables"]),
             # The YAML gives a path relative to the repo root; make it
             # absolute so it works from any working directory.
             folder=REPO_ROOT / m["folder"],
-            datamart_path=m["datamart_path"],
+            datamart_path=m.get("datamart_path"),
+            s3_url=m.get("s3_url"),
             late_after=timedelta(hours=m["late_after_hours"]),
             give_up_after=timedelta(hours=m["give_up_after_hours"]),
             backfill=timedelta(hours=m["backfill_hours"]),
@@ -151,7 +167,10 @@ def check_run_time(model: ModelConfig, run_time: datetime) -> None:
 
 
 def file_name(model: ModelConfig, variable: Variable, run_time: datetime, lead: int) -> str:
-    """The Datamart filename of one variable at one lead hour of one run.
+    """The filename of one variable at one lead hour of one run.
+
+    For ECCC models it's the Datamart's own name; for NOAA models it's
+    the name s3fetch saves the field under, in the same shape.
 
     The only place filenames are built, so the ingest (expected_files)
     and the extractor can never disagree about a name.
@@ -159,6 +178,6 @@ def file_name(model: ModelConfig, variable: Variable, run_time: datetime, lead: 
     # "%Y%m%dT%HZ" writes e.g. 20261028T12Z: the T and Z are copied as-is.
     # {lead:03d} pads to 3 digits, so 7 becomes "007", matching ECCC's PT007H.
     return (
-        f"{run_time:%Y%m%dT%HZ}_MSC_{model.name}_{variable.name}_{variable.level}"
+        f"{run_time:%Y%m%dT%HZ}_{model.producer}_{model.name}_{variable.name}_{variable.level}"
         f"_{model.grid}_PT{lead:03d}H.grib2"
     )

@@ -90,3 +90,41 @@ def test_sea_mask_must_be_a_downloaded_variable(tmp_path):
 
 def test_skip_sites_default_to_none():
     assert load_models()["HRDPS"].skip_sites == {}
+
+
+def test_gfs_run_has_three_fields_for_121_hours():
+    gfs = load_models()["GFS"]
+    assert gfs.files_per_run == 3 * 121
+    run = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    assert "20261208T12Z_NOAA_GFS_UGRD_AGL-10m_LatLon0.25_PT120H.grib2" in expected_files(gfs, run)
+
+
+def test_gfswave_skips_st_johns_with_a_reason():
+    assert "sheltered" in load_models()["GFSWAVE"].skip_sites["st_johns_smartatlantic"]
+
+
+def _models_with(tmp_path, **changes):
+    raw = yaml.safe_load((REPO_ROOT / "config" / "models.yaml").read_text())
+    for model, (key, value) in changes.items():
+        if value is None:
+            raw["models"][model].pop(key)
+        else:
+            raw["models"][model][key] = value
+    path = tmp_path / "models.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return path
+
+
+def test_model_needs_exactly_one_source(tmp_path):
+    both = _models_with(tmp_path, GFS=("datamart_path", "x/{name}"))
+    with pytest.raises(ValueError, match="exactly one of datamart_path and s3_url"):
+        load_models(both)
+
+
+def test_s3_variables_need_their_index_text(tmp_path):
+    raw = yaml.safe_load((REPO_ROOT / "config" / "models.yaml").read_text())
+    del raw["models"]["GFS"]["variables"][0]["index"]
+    path = tmp_path / "models.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="needs its 'index' text"):
+        load_models(path)

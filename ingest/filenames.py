@@ -13,6 +13,13 @@ RDWPS names have exactly the same shape, just different values:
 
     20261028T06Z_MSC_RDWPS_HTSGW_Sfc_RLatLon0.0225_PT031H.grib2
 
+GFS and GFS-Wave (Phase 2a) don't arrive as one file per field: NOAA
+publishes one big file per lead hour. ingest/s3fetch.py downloads only
+the fields we want and saves each under a name in this same shape, with
+NOAA as the producer, so everything downstream treats all models alike:
+
+    20261208T12Z_NOAA_GFS_UGRD_AGL-10m_LatLon0.25_PT006H.grib2
+
 Model + run time say which run a file belongs to.
 Variable + lead time say which file it is within that run.
 """
@@ -33,8 +40,8 @@ _FILENAME = re.compile(
     r"""
     (?P<run_date>\d{8})          # run date, YYYYMMDD, e.g. 20261028
     T(?P<run_hour>\d{2})Z        # 'T' + run hour + 'Z' (UTC), e.g. T12Z
-    _MSC_                        # producer: Meteorological Service of Canada
-    (?P<model>[A-Z]+)            # model, e.g. HRDPS or RDWPS
+    _(?P<producer>MSC|NOAA)_     # producer: Meteorological Service of Canada, or NOAA
+    (?P<model>[A-Z]+)            # model, e.g. HRDPS, RDWPS, GFS, GFSWAVE
     _(?P<variable>[A-Z0-9]+)     # variable, e.g. UGRD, WIND, HTSGW
     _(?P<level>[A-Za-z0-9.-]+)   # level: AGL-10m = 10 m above ground, Sfc = surface
     _(?P<grid>[A-Za-z]+[0-9.]+)  # grid: RLatLon0.0225 = rotated lat-lon, 0.0225 deg spacing
@@ -54,6 +61,7 @@ class ModelFile:
     """
 
     name: str
+    producer: str       # "MSC" or "NOAA"
     model: str
     run_time: datetime  # timezone-aware, UTC
     variable: str
@@ -67,7 +75,7 @@ class ModelFile:
 
 
 def parse_filename(name: str | Path) -> ModelFile:
-    """Split an ECCC model filename into its parts.
+    """Split a model filename (ECCC's, or our NOAA ones) into its parts.
 
     Accepts a bare filename or a full path; only the last part is used.
     Raises ValueError for anything that isn't a model filename, such as
@@ -84,7 +92,7 @@ def parse_filename(name: str | Path) -> ModelFile:
     # It was wrong in sr3, which adds extra text after the URL.)
     match = _FILENAME.fullmatch(name)
     if match is None:
-        raise ValueError(f"not an ECCC model filename: {name!r}")
+        raise ValueError(f"not a model filename: {name!r}")
 
     # Turn "20261028" + "12" into a datetime. strptime also rejects
     # impossible dates like month 13, raising ValueError for us.
@@ -98,6 +106,7 @@ def parse_filename(name: str | Path) -> ModelFile:
 
     return ModelFile(
         name=name,
+        producer=match["producer"],
         model=match["model"],
         run_time=run_time,
         variable=match["variable"],
