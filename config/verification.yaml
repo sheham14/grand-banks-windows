@@ -93,7 +93,6 @@ sites:
   st_johns_smartatlantic:
     variables:
       wind_speed: wind_speed                # raw only: anemometer height unknown
-      wind_direction: wind_direction        # converted from magnetic north (inferred)
       wave_height: wave_height_unspecified  # spectral or counted not stated
     # Not used to rank models: a coastal buoy in a sheltered bay scores
     # the location as much as the model.
@@ -104,6 +103,13 @@ sites:
         the sheltered approach to St. John's harbour (same reason as GFS-Wave)
     not_scored_variables:
       wave_period_peak: the buoy reports no peak period (only the largest single wave's period)
+      # The first snapshot (Dec 9) gave HRDPS a +11 degree bias here (+1 at
+      # 44139); without the magnetic correction it would be about -7. Coastal
+      # steering could explain either, so the data can't say which north
+      # the compass uses. Scored again once SmartAtlantic confirms it.
+      wind_direction: >-
+        compass reference unconfirmed (magnetic, inferred from SmartAtlantic's
+        website, or true); the two differ by 17 degrees, more than the errors measured
     note: coastal buoy; scores measure the location as much as the model
 
 # Shown with every set of scores, wherever they appear.
@@ -112,5 +118,5 @@ caveats:
   - "A small sample: about six weeks of autumn data. Hourly errors persist for a day or more and each hour is forecast by several runs, so the real number of independent cases is far below n_pairs; differences of a few tenths of a m/s between models are within noise."
   - "Buoy wind at 44139 is measured at 5 m; models forecast 10 m. Ranking uses the raw 5 m value; the 10 m figure is a neutral-air estimate, roughly +-5-10%."
   - "Model values are instantaneous; buoy values are 10-20 minute averages."
-  - "St. John's: no quality flags from the source, wave height type not stated, wind direction converted from magnetic north on inferred evidence."
+  - "St. John's: no quality flags from the source, wave height type not stated, wind direction not scored until its compass reference is confirmed."
   - "A learning project, not a safety tool."
