@@ -89,7 +89,10 @@ def assess(rows: list[Row], site_lat: float, site_lon: float, rules: dict, sourc
 
     series = _series(rows)
     for variable, hours in rules["flatline_hours"].get(source, {}).items():
-        _flatline(series.get(variable, []), variable, hours, suspect)
+        partner = rules["flatline_partner"].get(variable)
+        partner_series = {r.obs_time: r.value for r in series.get(partner["partner"], [])} if partner else {}
+        _flatline(series.get(variable, []), variable, hours, suspect, partner_series,
+                  partner["moved_more_than"] if partner else None)
     for variable, jump in rules["spike"].items():
         _spikes(series.get(variable, []), variable, jump, suspect)
 
@@ -170,13 +173,18 @@ def _wave_ratio(t, report, bounds, suspect) -> None:
             f"spectral/counted wave height ratio {ratio:.2f} (expected {bounds[0]} to {bounds[1]})")
 
 
-def _flatline(series: list[Row], variable: str, hours: float, suspect) -> None:
-    """A run of identical values lasting `hours` or more: a stuck sensor.
+def _flatline(series: list[Row], variable: str, hours: float, suspect,
+              partner: dict[datetime, float], moved_more_than: float | None) -> None:
+    """A run of identical values lasting `hours` or more: maybe a stuck sensor.
 
     Real wind wobbles at the resolution these buoys report (0.1 km/h,
-    0.1 m/s), so hours of exactly the same number point to a sensor
-    problem. Waves at 0.1 m can hold still for a few hours in steady seas,
-    so their limit is longer (config/obs_map.yaml, measured on real data).
+    0.1 m/s), so hours of exactly the same number can point to a sensor
+    problem. But a steady wind can hold a whole-degree direction for hours
+    too, so where the buoy has a second sensor on the same mast (partner:
+    its values by time), the run only counts as stuck if the partner
+    clearly moved meanwhile. Waves at 0.1 m can hold still for a few hours
+    in steady seas, so their limit is longer (config/obs_map.yaml,
+    measured on real data).
     """
     start = 0
     for i in range(1, len(series) + 1):
@@ -184,11 +192,27 @@ def _flatline(series: list[Row], variable: str, hours: float, suspect) -> None:
             continue
         run = series[start:i]
         span = run[-1].obs_time - run[0].obs_time
-        if len(run) > 1 and span >= timedelta(hours=hours):
+        if len(run) > 1 and span >= timedelta(hours=hours) and _partner_moved(run, partner, moved_more_than, variable):
             for r in run:
                 suspect[(r.obs_time, variable)].append(
-                    f"unchanged at {r.value:g} for {span.total_seconds() / 3600:.0f} h")
+                    f"unchanged at {r.value:g} for {span.total_seconds() / 3600:.0f} h"
+                    + (" while the other sensor moved" if partner else ""))
         start = i
+
+
+def _partner_moved(run: list[Row], partner: dict[datetime, float], limit: float | None, variable: str) -> bool:
+    """Did the second sensor move by more than `limit` during this run?
+
+    True if there's no second sensor to ask (then time alone decides).
+    """
+    values = [partner[r.obs_time] for r in run if r.obs_time in partner]
+    if limit is None or len(values) < 2:
+        return True
+    if "direction" in variable:
+        # Spread of directions measured as angles from the first, so 359
+        # and 1 count as 2 degrees apart, not 358.
+        return max(angle_between(values[0], v) for v in values) > limit
+    return max(values) - min(values) > limit
 
 
 def _spikes(series: list[Row], variable: str, jump: float, suspect) -> None:

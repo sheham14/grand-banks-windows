@@ -114,6 +114,16 @@ qc:
   # review's first suggestion, 4 h, flagged 6% of all SWOB wave heights).
   # NDBC isn't checked: it rounds to whole m/s and 10 degrees, so ordinary
   # weather looks stuck, and it's only the cross-check.
+  # A run of identical values only counts as stuck if the buoy's OTHER
+  # sensor on the same mast clearly moved meanwhile, by more than this.
+  # If both held steady, it's steady weather, not a fault. Found Dec 9:
+  # vane 1 read exactly 125 degrees for 4 h on Nov 5 while vane 2 moved
+  # only 129 to 131: a steady wind, which ECCC had rightly passed and
+  # our time-only rule wrongly called stuck. Wave height has no
+  # independent partner, so its longer time limit alone decides.
+  flatline_partner:
+    wind_speed: {partner: wind_speed_2, moved_more_than: 1.0}          # m/s
+    wind_direction: {partner: wind_direction_2, moved_more_than: 10}   # degrees
   flatline_hours:
     eccc_swob:
       wind_speed: 3

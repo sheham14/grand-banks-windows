@@ -118,6 +118,25 @@ def test_stuck_sensor_is_suspect():
     assert v[(_h(4), "wind_speed")] == ("ok", None)
 
 
+def test_steady_wind_is_not_a_stuck_vane():
+    # The real Nov 5 case: vane 1 at 125 for 4 h, vane 2 moving only
+    # 129 to 131. Both saw a steady wind; ECCC passed it, and so do we.
+    vane2 = [129, 130, 130, 131]
+    rows = [Row(_h(i), "wind_direction", 125.0, 100) for i in range(4)]
+    rows += [Row(_h(i), "wind_direction_2", float(v), 100) for i, v in enumerate(vane2)]
+    assert _verdicts(rows)[(_h(0), "wind_direction")] == ("ok", None)
+
+
+def test_vane_stuck_while_the_other_turns():
+    # Vane 1 frozen at 125 while vane 2 swings through 40 degrees: stuck.
+    vane2 = [120, 135, 150, 160]
+    rows = [Row(_h(i), "wind_direction", 125.0, 100) for i in range(4)]
+    rows += [Row(_h(i), "wind_direction_2", float(v), 100) for i, v in enumerate(vane2)]
+    status, reason = _verdicts(rows)[(_h(0), "wind_direction")]
+    assert status == "suspect"
+    assert "while the other sensor moved" in reason
+
+
 def test_three_equal_hours_are_fine():
     rows = [Row(_h(i), "wind_speed", 10.0, 100) for i in range(3)]  # 2 h unchanged
     assert all(s == "ok" for s, _ in _verdicts(rows).values())
