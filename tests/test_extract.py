@@ -175,3 +175,19 @@ def test_missing_files_are_skipped_not_filled(hrdps_cells):
     # made up: the result is simply empty.
     before = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
     assert extract_run(HRDPS, before, hrdps_cells, [24]) == []
+
+
+@need_real_files
+def test_skipped_site_is_left_out():
+    hrdps = dataclasses.replace(HRDPS, skip_sites={"st_johns_smartatlantic": "test reason"})
+    cells = locate_for_run(hrdps, RUN)
+    assert "st_johns_smartatlantic" not in cells
+    assert "nickerson_bank" in cells
+
+
+@need_real_files
+def test_skipping_an_unknown_site_is_refused():
+    # A typo in skip_sites would otherwise skip nothing, silently.
+    hrdps = dataclasses.replace(HRDPS, skip_sites={"st_johns": "typo"})
+    with pytest.raises(ExtractError, match="isn't in sites.yaml"):
+        locate_for_run(hrdps, RUN)

@@ -64,7 +64,7 @@ import eccodes
 
 from ingest.models import ModelConfig, check_run_time, file_name, load_models
 from ingest.params import GRIB_KEYS, Field, ModelParams, Scalar, load_param_map
-from ingest.sitegrid import SiteCell, load_sites, locate_sites
+from ingest.sitegrid import SiteCell, load_sites, locate_sites, read_sea_mask
 from ingest.wind import angle_between, direction_from, ms_to_knots, rotate_to_earth, speed
 
 log = logging.getLogger("ingest.extract")
@@ -330,12 +330,34 @@ def _expect_grid(where: str, name: str, f: _Points, cells: dict[str, SiteCell]) 
 
 
 def locate_for_run(model: ModelConfig, run_time: datetime) -> dict[str, SiteCell]:
-    """Site cells for `model`, using the first of this run's files that exists."""
+    """Site cells for `model`, using the first of this run's files that exists.
+
+    Sites listed in the model's skip_sites are left out (logged with the
+    reason). If the model has a sea_mask variable (GFS: LAND), the land
+    field from the same lead hour keeps sites on sea points.
+    """
+    sites = load_sites()
+    known = {s.id for s in sites}
+    for site_id, why in model.skip_sites.items():
+        if site_id not in known:
+            raise ExtractError(f"{model.name}: skip_sites names {site_id}, which isn't in sites.yaml")
+        log.info("%s: %s skipped: %s", model.name, site_id, why)
+    sites = [s for s in sites if s.id not in model.skip_sites]
+
     for var in model.variables:
+        if var.name == model.sea_mask:
+            continue  # the land field itself isn't the grid we read values from
         for lead in model.lead_hours:
             path = model.folder / file_name(model, var, run_time, lead)
-            if path.exists():
-                return locate_sites(path, load_sites())
+            if not path.exists():
+                continue
+            sea = None
+            if model.sea_mask:
+                land = _path(model, model.sea_mask, run_time, lead)
+                if not land.exists():
+                    raise ExtractError(f"{model.name} {run_time:%Y-%m-%d %HZ}: land field {land.name} missing")
+                sea = read_sea_mask(land)
+            return locate_sites(path, sites, label=model.name, sea=sea)
     raise ExtractError(f"{model.name} {run_time:%Y-%m-%d %HZ}: no files of this run in {model.folder}")
 
 

@@ -8,9 +8,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ingest.filenames import parse_filename
-from ingest.models import expected_files, load_models
+from ingest.models import REPO_ROOT, expected_files, load_models
 
 RAW = Path(__file__).resolve().parent.parent / "data" / "raw"
 MODELS = load_models()
@@ -75,3 +76,17 @@ def test_names_parse_back(model):
 def test_bad_run_times_are_rejected(run_time):
     with pytest.raises(ValueError):
         expected_files(MODELS["HRDPS"], run_time)
+
+
+def test_sea_mask_must_be_a_downloaded_variable(tmp_path):
+    # A land field we never download would make every run fail later.
+    raw = yaml.safe_load((REPO_ROOT / "config" / "models.yaml").read_text())
+    raw["models"]["HRDPS"]["sea_mask"] = "LAND"
+    path = tmp_path / "models.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="sea_mask LAND isn't one of its variables"):
+        load_models(path)
+
+
+def test_skip_sites_default_to_none():
+    assert load_models()["HRDPS"].skip_sites == {}

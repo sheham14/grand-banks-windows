@@ -25,6 +25,16 @@ Nickerson Bank is (955, 2337) on HRDPS but (953, 2335) on RDWPS.
 Reusing the HRDPS cell for waves would read a point 8 km from the site,
 and nothing would complain.
 
+Grids of any spacing (Phase 2a, Dec 9). How far a site may be from its
+nearest point depends on the grid: about 1.8 km at most on HRDPS's
+2.5 km grid, but 10.75 km is normal on GFS's 0.25 degree grid. So the
+limit isn't a fixed number; it's measured from the grid around the
+nearest point (see reach_km). Some grids also need help knowing where
+the sea is: GFS's wind grid has a value everywhere, land included, so
+its land field (LAND) can be passed in as a mask. And a site a model
+can't sensibly represent is skipped by name, with a reason, in
+config/models.yaml (skip_sites), never silently.
+
 Simplifications, stated so nobody mistakes them for more:
   - We take the nearest point's value. Operational point forecasts often
     interpolate from the surrounding points instead; at 2.5 km spacing
@@ -60,27 +70,43 @@ DEFAULT_SITES = REPO_ROOT / "config" / "sites.yaml"
 # 2.5 km grid spacing.
 EARTH_RADIUS_KM = 6371.0
 
-# On a 2.5 km grid a site is never more than half a cell's diagonal from
-# a point: about 1.8 km. Further than 2 km means the site is outside this
-# grid, or its coordinates are wrong (e.g. a longitude missing its minus).
-MAX_DISTANCE_KM = 2.0
+# Inside a grid, a site is never more than half a cell's diagonal from
+# its nearest point. reach_km() measures that half-diagonal at the
+# nearest point and adds this margin, for rounding and for cells that
+# change size across the grid. Further than that means the site is
+# outside this grid, or its coordinates are wrong (e.g. a longitude
+# missing its minus). Measured limits: about 1.9 km on HRDPS and RDWPS
+# (the old fixed limit was 2.0), 18.5 km on GFS and 12.3 km on GFS-Wave
+# near St. John's.
+REACH_MARGIN = 1.1
 
 # How far we'll move a site whose nearest point has no data (land, for
 # the wave model). Beyond this the point no longer stands for the site.
-# 10 km is our own judgment call, not a standard.
-MAX_MOVE_KM = 10.0
+# 10 km is our own judgment call, not a standard. On a coarse grid the
+# move limit is never smaller than the grid's own reach: a sea point no
+# further away than an ordinary nearest point can't be refused for being
+# "too far".
+MIN_MOVE_KM = 10.0
 
-# The order the points are stored in, as read by hand on 2026-11-01 from
-# both an HRDPS and an RDWPS file: row by row, starting at the grid's
-# bottom-left corner, each row in the grid's x direction. Then the point
-# in row j, column i is number j * Ni + i in the file's flat list (Ni =
-# points per row). Another order would make that formula wrong, so we
-# refuse it instead of guessing.
+# In a land field (GFS's LAND: 1 = land, 0 = sea), values below this
+# count as sea. LAND only ever holds 0 or 1 (checked Dec 9), so the
+# middle is a safe cut even if a fraction ever appears.
+SEA_BELOW = 0.5
+
+# The order the points are stored in: row by row, each row in the grid's
+# x direction (read by hand on 2026-11-01 from HRDPS and RDWPS files,
+# and on 2026-12-09 from GFS and GFS-Wave). Then the point in stored row
+# j, column i is number j * Ni + i in the file's flat list (Ni = points
+# per row). Another order would make that formula wrong, so we refuse it
+# instead of guessing.
 _EXPECTED_ORDER = {
     "iScansNegatively": 0,       # within a row, columns go in increasing x
-    "jScansPositively": 1,       # rows go upward from the grid's bottom edge
     "jPointsAreConsecutive": 0,  # a whole row is stored before the next one
 }
+# Which way the rows go doesn't matter to that formula, so both are
+# fine: ECCC stores rows upward from the bottom edge (1), GFS downward
+# from the top, 90N first (0). It only changes what "row 0" means.
+_ROW_DIRECTIONS = {0, 1}
 
 
 class SiteGridError(Exception):
@@ -103,7 +129,8 @@ class SiteCell:
     """Where one site sits on one model's grid."""
 
     site_id: str
-    row: int            # j, counted from the grid's bottom edge
+    row: int            # j, counted in stored order: from the bottom edge for ECCC,
+                        # from the top (north) for GFS (see _ROW_DIRECTIONS)
     col: int            # i, counted from the grid's left edge
     index: int          # row * Ni + col: where its value sits in the file's flat list
     lat: float          # where that grid point really is
@@ -162,43 +189,71 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(a))
 
 
+def reach_km(lats: np.ndarray, lons: np.ndarray, ni: int, index: int) -> float:
+    """How far from a grid point a site inside this grid can be, in km.
+
+    Half the diagonal of the grid cell at `index`, measured from its
+    neighbours in the same row and the same column, plus REACH_MARGIN.
+    Measured, not worked out from the grid's spacing in degrees, so it
+    works the same on HRDPS's tilted grid and GFS's plain one, and
+    follows cells that narrow towards the pole.
+    """
+    n = len(lats)
+
+    def step_km(other: int) -> float:
+        return float(haversine_km(lats[index], lons[index], lats[other], lons[other]))
+
+    # One neighbour along the row and one along the column; at an edge,
+    # the one on the other side.
+    col = index % ni
+    along_row = step_km(index + 1 if col < ni - 1 else index - 1)
+    along_col = step_km(index + ni if index + ni < n else index - ni)
+    return REACH_MARGIN * 0.5 * math.hypot(along_row, along_col)
+
+
 def nearest_cell(
     lats: np.ndarray,
     lons: np.ndarray,
     site_lat: float,
     site_lon: float,
+    ni: int,
     has_data: np.ndarray | None = None,
 ) -> tuple[int, float, bool]:
     """Find the grid point closest to a site.
 
     lats, lons: the file's flat lists of point positions.
+    ni: points per row, to measure the cell (reach_km).
     has_data: for grids with a mask, True where a point has a value.
       RDWPS masks land and everything outside the wave model's area
-      (65% of its points). None means every point has data (HRDPS).
+      (65% of its points); for GFS wind it comes from the LAND field.
+      None means every point counts (HRDPS).
 
     Returns (index, distance_km, moved). Raises SiteGridError if the
-    site is off the grid, or no point with data is within MAX_MOVE_KM.
+    site is off the grid, or no point with data is close enough.
     """
     dist = haversine_km(site_lat, site_lon, lats, lons)  # one distance per point
     k = int(dist.argmin())  # argmin: the position of the smallest
-    if dist[k] > MAX_DISTANCE_KM:
+    reach = reach_km(lats, lons, ni, k)
+    if dist[k] > reach:
         raise SiteGridError(
-            f"nearest point is {dist[k]:.0f} km away, so "
-            f"({site_lat}, {site_lon}) is outside this grid"
+            f"nearest point is {dist[k]:.1f} km away (this grid's limit is {reach:.1f} km), "
+            f"so ({site_lat}, {site_lon}) is outside this grid"
         )
     if has_data is None or has_data[k]:
         return k, float(dist[k]), False
 
     # The nearest point has no data (for waves: it's land). Take the
     # nearest point that does, if it's close enough to still stand for
-    # the site. Real example: St. John's harbour's nearest RDWPS point is
-    # land; the nearest sea point is 4.57 km away.
+    # the site. Real examples: St. John's harbour's nearest RDWPS point is
+    # land, the nearest sea point 4.57 km away; on GFS's wind grid it's
+    # land too, the nearest sea point 12.32 km away.
+    max_move = max(MIN_MOVE_KM, reach)
     dist_with_data = np.where(has_data, dist, np.inf)  # masked points can't win
     k = int(dist_with_data.argmin())
-    if dist_with_data[k] > MAX_MOVE_KM:
+    if dist_with_data[k] > max_move:
         raise SiteGridError(
             f"nearest point with data is {dist_with_data[k]:.1f} km away "
-            f"(limit {MAX_MOVE_KM:.0f} km)"
+            f"(limit {max_move:.1f} km)"
         )
     return k, float(dist_with_data[k]), True
 
@@ -233,24 +288,43 @@ def row_tilt(lats: np.ndarray, lons: np.ndarray, ni: int, index: int) -> float:
     return math.degrees(math.atan2(d_north, d_east))
 
 
-def locate_sites(grib_path: Path, sites: list[Site]) -> dict[str, SiteCell]:
+def locate_sites(
+    grib_path: Path,
+    sites: list[Site],
+    label: str | None = None,
+    sea: np.ndarray | None = None,
+) -> dict[str, SiteCell]:
     """Place every site on the grid used by the file at grib_path.
 
     Any file of a model will do: all of a model's files share one grid.
+    label: the model's name, for log messages (default: from the filename,
+      or the filename itself if it isn't one of ours, e.g. a test sample).
+    sea: optional mask, True where a point is sea (read_sea_mask), for a
+      grid that has values over land too. Combined with the file's own
+      mask, if it has one: a point must pass both.
     Returns {site id: SiteCell}. Raises SiteGridError if the file's
     points are stored in an unexpected order or a site can't be placed.
     """
     grid = _read_grid(grib_path)
-    model = parse_filename(grib_path).model
+    if label is None:
+        try:
+            label = parse_filename(grib_path).model
+        except ValueError:
+            label = grib_path.name
+    has_data = grid.has_data
+    if sea is not None:
+        if sea.shape != grid.lats.shape:
+            raise SiteGridError(f"{label}: sea mask has {sea.size} points, grid has {grid.lats.size}")
+        has_data = sea if has_data is None else (has_data & sea)
 
     cells = {}
     for site in sites:
         try:
-            k, dist, moved = nearest_cell(grid.lats, grid.lons, site.lat, site.lon, grid.has_data)
+            k, dist, moved = nearest_cell(grid.lats, grid.lons, site.lat, site.lon, grid.ni, has_data)
             tilt = row_tilt(grid.lats, grid.lons, grid.ni, k)
         except SiteGridError as e:
             # Add which site and model, so the log says where it failed.
-            raise SiteGridError(f"{site.id} on {model}: {e}") from e
+            raise SiteGridError(f"{site.id} on {label}: {e}") from e
 
         # Undo index = row * Ni + col: divmod gives (row, col) in one step.
         row, col = divmod(k, grid.ni)
@@ -261,13 +335,29 @@ def locate_sites(grib_path: Path, sites: list[Site]) -> dict[str, SiteCell]:
         )
 
         message = "%s %s: cell (%d, %d), %.2f km away, tilt %.1f deg"
-        args = (site.id, model, row, col, dist, tilt)
+        args = (site.id, label, row, col, dist, tilt)
         if moved:
             # Worth a warning: this value comes from further away than usual.
             log.warning(message + " (moved: the nearest point has no data)", *args)
         else:
             log.info(message, *args)
     return cells
+
+
+def read_sea_mask(path: Path) -> np.ndarray:
+    """True where a land field (GFS's LAND: 1 = land, 0 = sea) says sea.
+
+    Flat, in the same point order as the model's other files, so it can
+    be passed straight to locate_sites(sea=...).
+    """
+    with open(path, "rb") as f:
+        handle = eccodes.codes_grib_new_from_file(f)
+        if handle is None:
+            raise SiteGridError(f"{path.name}: no GRIB message in the file")
+        try:
+            return eccodes.codes_get_values(handle) < SEA_BELOW
+        finally:
+            eccodes.codes_release(handle)
 
 
 def _read_grid(path: Path) -> _Grid:
@@ -280,8 +370,11 @@ def _read_grid(path: Path) -> _Grid:
             raise SiteGridError(f"{path.name}: no GRIB message in the file")
         try:
             order = {key: eccodes.codes_get(handle, key) for key in _EXPECTED_ORDER}
-            if order != _EXPECTED_ORDER:
-                raise SiteGridError(f"{path.name}: points stored in an unexpected order {order}")
+            rows = eccodes.codes_get(handle, "jScansPositively")
+            if order != _EXPECTED_ORDER or rows not in _ROW_DIRECTIONS:
+                raise SiteGridError(
+                    f"{path.name}: points stored in an unexpected order {order}, jScansPositively={rows}"
+                )
 
             ni = eccodes.codes_get(handle, "Ni")
             nj = eccodes.codes_get(handle, "Nj")
@@ -307,9 +400,11 @@ def _read_grid(path: Path) -> _Grid:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Show where each site sits on a model's grid.")
     parser.add_argument("grib_file", type=Path, help="any one file of the model")
+    parser.add_argument("--land", type=Path, help="a land field (e.g. GFS LAND) to keep sites off land")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    locate_sites(args.grib_file, load_sites())
+    sea = read_sea_mask(args.land) if args.land else None
+    locate_sites(args.grib_file, load_sites(), sea=sea)
 
 
 # Runs main() only when started as a program, not when imported.

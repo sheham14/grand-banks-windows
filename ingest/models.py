@@ -17,7 +17,7 @@ The names are built in the same format that ingest/filenames.py parses;
 the tests check that the two agree.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -57,6 +57,14 @@ class ModelConfig:
     give_up_after: timedelta        # run time + this, not complete -> "incomplete"
     backfill: timedelta             # how far back the fallback fills gaps
     keep_raw: timedelta             # raw files older than this can go, once extracted
+    # Sites this model can't sensibly represent, with the reason:
+    # {site id: why}. Skipped by name, never silently; scoring shows
+    # them as "not scored" with the reason. Empty for most models.
+    skip_sites: dict[str, str] = field(default_factory=dict)
+    # A variable holding a land field (1 = land, 0 = sea), for grids that
+    # have values over land too (GFS wind). sitegrid then keeps sites on
+    # sea points. None: the grid's own mask, if any, is enough.
+    sea_mask: str | None = None
 
     @property
     def files_per_run(self) -> int:
@@ -100,7 +108,12 @@ def load_models(path: Path = DEFAULT_CONFIG) -> dict[str, ModelConfig]:
             give_up_after=timedelta(hours=m["give_up_after_hours"]),
             backfill=timedelta(hours=m["backfill_hours"]),
             keep_raw=timedelta(days=m["keep_raw_days"]),
+            # `or {}`: an empty "skip_sites:" in YAML reads as None.
+            skip_sites=dict(m.get("skip_sites") or {}),
+            sea_mask=m.get("sea_mask"),
         )
+        if models[name].sea_mask and models[name].sea_mask not in {v.name for v in models[name].variables}:
+            raise ValueError(f"{name}: sea_mask {models[name].sea_mask} isn't one of its variables")
     return models
 
 
