@@ -14,6 +14,7 @@ import pytest
 
 from ingest.observations import (
     ObsError,
+    declination_for,
     load_buoy_sites,
     load_obs_map,
     parse_erddap_csv,
@@ -59,6 +60,9 @@ def test_swob_dec_9_1405():
     assert v["wave_height"].height_m is None             # not a wind sensor
     assert v["wave_period_peak"].value == 10.0
     assert (v["buoy_latitude"].value, v["buoy_longitude"].value) == (44.24008, -57.0875)
+    # For the stability split: air 1.1 degC colder than the sea.
+    assert (v["air_temperature"].value, v["sea_temperature"].value) == (6.6, 7.7)
+    assert v["air_temperature"].unit == "degC"
 
 
 def test_swob_missing_waves_become_gaps():
@@ -92,6 +96,41 @@ def test_erddap_rows():
     assert first["wind_speed"].window_start is None  # averaging window not documented
     assert "wave_height_unspecified" in first     # not called spectral until confirmed
     assert len({o.obs_time for o in obs}) == 12   # 6 hours, half-hourly
+
+
+def test_erddap_direction_turned_to_true_north():
+    # 351 degrees from MAGNETIC north in the file; declination 2026 is
+    # -17.25 (west), so from TRUE north it's 333.75.
+    fields = [f for f in FIELDS["smartatlantic_erddap"] if f.name == "wind_dir_avg"]
+    obs = parse_erddap_csv((FIXTURES / "SMA_st_johns_2026-12-08T00-06.csv").read_text(), SMA, fields, "test")
+    assert obs[0].value == pytest.approx(333.75)
+
+
+def test_declination_wraps_past_north():
+    # 5 degrees magnetic is 347.75 true, not -12.25.
+    fm = next(f for f in FIELDS["smartatlantic_erddap"] if f.name == "wind_dir_avg")
+    assert fm.convert(5, 2026) == pytest.approx(347.75)
+
+
+def test_declination_for_a_year_not_listed():
+    table = ((2025, -17.45), (2026, -17.25))
+    assert declination_for(table, 2025) == -17.45
+    assert declination_for(table, 2027) == -17.25  # newest known, not a crash on Jan 1
+    with pytest.raises(ObsError, match="no magnetic declination for 2020"):
+        declination_for(table, 2020)
+
+
+def test_magnetic_field_needs_a_declination(tmp_path):
+    p = tmp_path / "obs_map.yaml"
+    p.write_text("""
+sources:
+  s:
+    fields:
+      d: {variable: wind_direction, unit_in_file: degree, unit: degrees, magnetic: true}
+qc: {}
+""")
+    with pytest.raises(ObsError, match="no magnetic_declination"):
+        load_obs_map(p)
 
 
 # --- NDBC ----------------------------------------------------------------------------

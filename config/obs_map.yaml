@@ -16,6 +16,8 @@
 #                   report time; only where the source documents it
 #   wind_sensor     true = it comes from an anemometer, so the site's
 #                   anemometer height (sites.yaml) is stored with it
+#   magnetic        true = a direction from magnetic north; the source's
+#                   magnetic_declination turns it into true north
 #
 # Facts behind each source: research notes, section 14.
 
@@ -46,19 +48,32 @@ sources:
       # Where the buoy actually is, for the off-station check.
       crnt_buoy_lat:  {variable: buoy_latitude,  unit_in_file: "°", unit: degrees}
       crnt_buoy_long: {variable: buoy_longitude, unit_in_file: "°", unit: degrees}
+      # Air and sea temperature, for verification's stability split (step 5):
+      # air colder than the sea stirs the lowest air (unstable), so wind at
+      # 5 m and 10 m differ less than in stable air. Not scored themselves.
+      avg_air_temp_pst10mts:     {variable: air_temperature, unit_in_file: "°C", unit: degC, window_minutes: 10}
+      avg_sea_sfc_temp_pst10mts: {variable: sea_temperature, unit_in_file: "°C", unit: degC, window_minutes: 10}
 
   # SmartAtlantic's St. John's buoy, from its ERDDAP server. Rows at
   # hh:00:01 and hh:30:01. No quality flags at all, and the averaging
   # window isn't documented, so window_minutes is left out.
   smartatlantic_erddap:
     server: https://www.smartatlantic.ca/erddap
+    # Its compass gives directions from MAGNETIC north; we store them from
+    # TRUE north (true = magnetic + declination; declination here is west,
+    # so negative). Not stated in the ERDDAP metadata: inferred on Dec 9
+    # from SmartAtlantic's own website, which treats every buoy without a
+    # "true" override (St. John's has none) as magnetic and adds these
+    # values, per year, before display (smartatlantic.ca/stations.json,
+    # America/St_Johns; research notes section 15). A year missing here
+    # uses the latest year listed (it moves about 0.2 degrees a year).
+    magnetic_declination: {2025: -17.45, 2026: -17.25}
     fields:
       wind_spd_avg:  {variable: wind_speed,       unit_in_file: "m s-1",  unit: m/s,     wind_sensor: true}
-      # "Wind From Direction". Whether from TRUE or MAGNETIC north is
-      # unverified (about 18 degrees apart here): check before scoring direction.
-      wind_dir_avg:  {variable: wind_direction,   unit_in_file: degree,   unit: degrees, wind_sensor: true}
+      # "Wind From Direction", magnetic (see above): converted to true.
+      wind_dir_avg:  {variable: wind_direction,   unit_in_file: degree,   unit: degrees, wind_sensor: true, magnetic: true}
       wind_spd2_avg: {variable: wind_speed_2,     unit_in_file: "m s-1",  unit: m/s,     wind_sensor: true}
-      wind_dir2_avg: {variable: wind_direction_2, unit_in_file: degree,   unit: degrees, wind_sensor: true}
+      wind_dir2_avg: {variable: wind_direction_2, unit_in_file: degree,   unit: degrees, wind_sensor: true, magnetic: true}
       # Spectral or counted isn't stated, so it gets its own name until
       # it's confirmed; scoring it as model Hs would assume the answer.
       wave_ht_sig:   {variable: wave_height_unspecified, unit_in_file: m, unit: m}
@@ -104,6 +119,8 @@ qc:
     wave_height_unspecified: [0, 25]
     wave_period_peak: [1, 30]
     wave_period_significant: [1, 30]
+    air_temperature: [-40, 40]
+    sea_temperature: [-3, 35]
   # The same value for this many hours or more = suspect (a stuck sensor).
   # Per source, because what counts as "stuck" depends on how finely a
   # source rounds. Set from 6 weeks of real data (Oct 28 to Dec 9): the
@@ -138,6 +155,7 @@ qc:
   spike:
     wind_speed: 8.0
     wave_height: 1.5
+    wave_height_unspecified: 1.5   # St. John's (added Dec 9, step 5 review)
   # The two anemometers disagree = sensor 1's value is suspect.
   anemometers:
     speed_diff_ms: 1.5         # more than this many m/s apart...

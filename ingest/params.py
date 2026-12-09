@@ -49,6 +49,7 @@ CONVERSIONS: dict[tuple[str, str], Callable[[float], float]] = {
     ("degrees_north", "degrees"): lambda x: x,
     ("degrees_east", "degrees"): lambda x: x,
     ("sec", "s"): lambda x: x,                # NDBC
+    ("°C", "degC"): lambda x: x,              # SWOB air and sea temperature
 }
 
 # The GRIB keys an entry may require. All are numbers. Limiting them to

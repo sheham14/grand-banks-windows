@@ -33,6 +33,7 @@ Run it:
     python -m ingest.observations --once        # one pass, then exit
     python -m ingest.observations --qc-all      # re-run QC over all history (after changing a rule)
     python -m ingest.observations --crosscheck  # NDBC vs our SWOB parsing, hour by hour
+    python -m ingest.observations --refetch-from 2026-10-28   # re-read history after an obs_map change
 """
 
 import argparse
@@ -91,11 +92,31 @@ class FieldMap:
     unit: str
     window_minutes: int | None  # averaging period ending at the report time; None = undocumented
     wind_sensor: bool
+    # For a direction from magnetic north: the source's declination by
+    # year, ((2025, -17.45), (2026, -17.25)). Empty = already true north.
+    declination: tuple[tuple[int, float], ...] = ()
 
-    def convert(self, value: float) -> float:
+    def convert(self, value: float, year: int | None = None) -> float:
+        """The value in our unit; `year` is needed only for a magnetic direction."""
         v = CONVERSIONS[(self.unit_in_file, self.unit)](value)
+        if self.declination:
+            v += declination_for(self.declination, year)
         # 360 and 0 are the same direction; store one of them.
         return v % 360 if self.unit == "degrees" and "direction" in self.variable else v
+
+
+def declination_for(table: tuple[tuple[int, float], ...], year: int | None) -> float:
+    """The declination for `year`: that year's entry, else the latest year before it.
+
+    A year past the table (say 2027, before anyone updates the config)
+    uses the newest value, about 0.2 degrees out: far better than
+    stopping the job on January 1. A year BEFORE the table is an error,
+    since nothing older is known.
+    """
+    known = [(y, d) for y, d in table if year is not None and y <= year]
+    if not known:
+        raise ObsError(f"no magnetic declination for {year} (table starts {min(y for y, _ in table)})")
+    return max(known)[1]
 
 
 @dataclass(frozen=True)
@@ -140,14 +161,20 @@ def load_obs_map(path: Path = DEFAULT_OBS_MAP) -> tuple[dict, dict[str, list[Fie
     fields = {}
     for source, cfg in raw["sources"].items():
         fields[source] = []
+        table = tuple(sorted((int(y), float(d)) for y, d in (cfg.get("magnetic_declination") or {}).items()))
         for name, spec in cfg["fields"].items():
             if (spec["unit_in_file"], spec["unit"]) not in CONVERSIONS:
                 raise ObsError(f"{source} {name}: no known conversion from "
                                f"{spec['unit_in_file']!r} to {spec['unit']!r} (add one to params.CONVERSIONS)")
+            # A magnetic field without a declination table would be stored
+            # silently 17 degrees off: refuse it at start-up instead.
+            if spec.get("magnetic") and not table:
+                raise ObsError(f"{source} {name}: marked magnetic, but {source} has no magnetic_declination")
             fields[source].append(FieldMap(
                 name=name, variable=spec["variable"], unit_in_file=spec["unit_in_file"],
                 unit=spec["unit"], window_minutes=spec.get("window_minutes"),
                 wind_sensor=bool(spec.get("wind_sensor")),
+                declination=table if spec.get("magnetic") else (),
             ))
     return raw["sources"], fields, raw["qc"]
 
@@ -173,7 +200,7 @@ def _obs(site: BuoySite, source: str, t: datetime, fm: FieldMap, value: float | 
     window = timedelta(minutes=fm.window_minutes) if fm.window_minutes else None
     return Obs(
         site_id=site.id, source=source, obs_time=t, variable=fm.variable,
-        value=None if value is None else fm.convert(value), unit=fm.unit,
+        value=None if value is None else fm.convert(value, t.year), unit=fm.unit,
         window_start=t - window if window else None, window_end=t if window else None,
         height_m=site.anemometer_height_m if fm.wind_sensor else None,
         source_flag=flag, source_ref=ref,
@@ -386,8 +413,15 @@ def run_qc(conn: psycopg.Connection, site: BuoySite, source: str, since: datetim
 # --- one pass -----------------------------------------------------------------
 
 def run_pass(conn: psycopg.Connection, sources: dict, fields: dict[str, list[FieldMap]],
-             rules: dict, sites: list[BuoySite]) -> None:
-    """Collect from every source, save, then QC what came in."""
+             rules: dict, sites: list[BuoySite], refetch_from: datetime | None = None) -> None:
+    """Collect from every source, save, then QC what came in.
+
+    refetch_from: read SWOB files and SmartAtlantic rows from this time
+    instead of the usual last day or two. Used once after obs_map.yaml
+    changes how stored values are read (a new field, a conversion), so
+    history is rewritten too; save_observations updates only rows whose
+    value actually changed.
+    """
     by_buoy = {s.buoy_id: s for s in sites if s.buoy_id}
     collected: dict[tuple[str, str], list[Obs]] = defaultdict(list)  # (site, source) -> observations
 
@@ -395,6 +429,8 @@ def run_pass(conn: psycopg.Connection, sources: dict, fields: dict[str, list[Fie
     newest = [newest_obs_time(conn, "eccc_swob", s.id) for s in by_buoy.values()]
     since = min((t for t in newest if t), default=None)
     since = since - REFETCH["eccc_swob"] if since and all(newest) else None
+    if refetch_from:
+        since = refetch_from
     for path in _swob_files(since):
         try:
             for o in parse_swob(path, by_buoy, fields["eccc_swob"]):
@@ -409,6 +445,7 @@ def run_pass(conn: psycopg.Connection, sources: dict, fields: dict[str, list[Fie
             if site.erddap_dataset:
                 last = newest_obs_time(conn, "smartatlantic_erddap", site.id)
                 start = last - REFETCH["smartatlantic_erddap"] if last else HISTORY_START
+                start = refetch_from or start
                 for o in fetch_erddap(sources["smartatlantic_erddap"]["server"], site,
                                       fields["smartatlantic_erddap"], start):
                     collected[(o.site_id, o.source)].append(o)
@@ -463,6 +500,9 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="one pass, then exit")
     parser.add_argument("--qc-all", action="store_true", help="re-run QC over all history, then exit")
     parser.add_argument("--crosscheck", action="store_true", help="compare NDBC with our SWOB parse, then exit")
+    parser.add_argument("--refetch-from", type=lambda s: datetime.fromisoformat(s).replace(tzinfo=timezone.utc),
+                        help="one pass re-reading SWOB and SmartAtlantic from this UTC date "
+                             "(e.g. 2026-10-28), after an obs_map.yaml change; then exit")
     args = parser.parse_args()
 
     logging.Formatter.converter = time.gmtime
@@ -484,6 +524,9 @@ def main() -> None:
                     n = run_qc(conn, site, source, None, rules)
                     if n:
                         log.info("%s %s: %d verdicts changed", site.id, source, n)
+            return
+        if args.refetch_from:
+            run_pass(conn, sources, fields, rules, sites, refetch_from=args.refetch_from)
             return
         while True:
             run_pass(conn, sources, fields, rules, sites)
