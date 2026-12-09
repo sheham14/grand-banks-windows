@@ -42,13 +42,19 @@ import psycopg
 
 from ingest.db import connect, mark_extract_failed, next_run_to_extract, save_point_values
 from ingest.extract import extract_run, locate_for_run
+from ingest.params import ModelParams, load_param_map
 from ingest.models import ModelConfig, load_models
 
 log = logging.getLogger("ingest.store")
 
 
-def extract_next(conn: psycopg.Connection, models: dict[str, ModelConfig]) -> bool:
-    """Extract and store the newest waiting run. Returns False if none was waiting."""
+def extract_next(
+    conn: psycopg.Connection, models: dict[str, ModelConfig], params: dict[str, ModelParams]
+) -> bool:
+    """Extract and store the newest waiting run. Returns False if none was waiting.
+
+    params: config/param_map.yaml, loaded once by main() (see there).
+    """
     run = next_run_to_extract(conn, list(models))
     if run is None:
         return False
@@ -60,7 +66,7 @@ def extract_next(conn: psycopg.Connection, models: dict[str, ModelConfig]) -> bo
     started = time.monotonic()
     try:
         cells = locate_for_run(model, run_time)
-        values = extract_run(model, run_time, cells)
+        values = extract_run(model, run_time, cells, params=params[model_name])
         if not values:
             # A finished run with no files on disk: deleted, or a wrong
             # folder. Storing "extracted, 0 values" would hide that.
@@ -93,6 +99,15 @@ def main() -> None:
     )
 
     models = load_models()
+    # Read the parameter map ONCE, here, before touching any run. A
+    # mistake in it (say a unit typo) then stops this job straight away
+    # with a clear message. Read inside each extraction instead, the same
+    # mistake would be caught by extract_next's catch-all and mark EVERY
+    # new run as refused, one by one, each needing a manual reset.
+    params = load_param_map(models=models)
+    unmapped = sorted(set(models) - set(params))
+    if unmapped:
+        raise SystemExit(f"no entry in config/param_map.yaml for {unmapped}; nothing could be extracted")
     conn = None
     while True:
         did_one = False
@@ -101,7 +116,7 @@ def main() -> None:
             # Postgres restart instead of crashing.
             if conn is None or conn.closed:
                 conn = connect()
-            did_one = extract_next(conn, models)
+            did_one = extract_next(conn, models, params)
         except psycopg.OperationalError as e:
             log.error("database unavailable, will retry: %s", e)
             conn = None

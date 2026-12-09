@@ -7,9 +7,10 @@ is a config edit, and the extractor has no model-specific `if`s.
 
 Everything is checked when the file is loaded, before any GRIB file is
 opened: an unknown unit conversion, a source that models.yaml doesn't
-download, a wind entry without both u and v. A config mistake then
-stops the job at start-up with a clear message, instead of surfacing
-halfway through a run.
+download, a wind entry without both u and v. The store job loads it once
+when it starts (ingest/store.py main), so a config mistake stops the job
+with a clear message instead of surfacing halfway through a run. The
+tests load the real file too, so it's normally caught before deploying.
 
 Look at it by hand:
     python -m ingest.params
