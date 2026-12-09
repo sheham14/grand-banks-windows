@@ -1,0 +1,64 @@
+# Parameter mapping: which GRIB field is which of OUR variables, per model
+# (Phase 2a, build step 2).
+#
+# The same quantity has different names, codes, levels and quirks in
+# different models. This table is the one place that knows them, so the
+# extractor (ingest/extract.py) has no model names in it at all. Adding a
+# variable to an existing model means editing this file (and the download
+# list in models.yaml), not code.
+#
+# Each model has two kinds of entry:
+#
+#   wind:     a u/v pair, turned into wind_speed (m/s) and wind_direction
+#             (degrees, where the wind comes FROM). Optional `check`: the
+#             model's own direction field, used as an answer key; if ours
+#             differs by more than 5 degrees the run is refused (see
+#             extract.py for why).
+#   scalars:  plain fields copied across, with a unit conversion if needed.
+#             The key is our name for it, e.g. wave_height.
+#
+# Every field lists:
+#   source        the variable name in models.yaml (and so in the filename)
+#   grib          GRIB2 codes the decoded message MUST carry, checked on
+#                 every file; any mismatch refuses the run. This catches a
+#                 file that is named one thing but holds another, or u and
+#                 v swapped. Keys are ecCodes key names:
+#                   discipline / parameterCategory / parameterNumber:
+#                     WMO GRIB2 code tables 0.0 and 4.2 (what the field is)
+#                   typeOfFirstFixedSurface: WMO table 4.5 (what kind of
+#                     level): 1 = the surface, 103 = height above ground (m)
+#                   level: the level's value, e.g. 10 for 10 m. Left out
+#                     for type 1: "the surface" has no height, and models
+#                     write different numbers there (RDWPS 0, GFS-Wave 1).
+#   unit_in_file  the unit ecCodes reports, written its way ("m s**-1")
+#   unit          (scalars only) the unit we store. ingest/params.py holds
+#                 the list of known conversions; an unknown pair is refused
+#                 when this file is loaded, not halfway through a run.
+#
+# Codes checked against real files on 2026-12-09 (HRDPS and RDWPS 06Z
+# Dec 9, hour 6, on the VM), reading typeOfFirstFixedSurface as a number:
+# ecCodes' text label for it is "sfc" for BOTH 1 and 103, so the text
+# can't tell 10 m above ground from the surface.
+
+models:
+  HRDPS:
+    wind:
+      # ECCC's HRDPS u/v follow the tilted grid's own axes
+      # (uvRelativeToGrid = 1). The extractor reads that flag from the
+      # files and rotates; nothing here needs to say so.
+      u: {source: UGRD, grib: {discipline: 0, parameterCategory: 2, parameterNumber: 2, typeOfFirstFixedSurface: 103, level: 10}, unit_in_file: "m s**-1"}
+      v: {source: VGRD, grib: {discipline: 0, parameterCategory: 2, parameterNumber: 3, typeOfFirstFixedSurface: 103, level: 10}, unit_in_file: "m s**-1"}
+      # WDIR is measured from TRUE north ("Degree true"), so it checks
+      # the rotation. Not stored.
+      check: {source: WDIR, grib: {discipline: 0, parameterCategory: 2, parameterNumber: 0, typeOfFirstFixedSurface: 103, level: 10}, unit_in_file: "Degree true"}
+    # HRDPS's WIND (speed) file is downloaded but not read: we compute
+    # speed from u and v, and skipping it saves a quarter of the decoding.
+
+  RDWPS:
+    scalars:
+      # Significant wave height: the model's spectral Hm0, NOT the
+      # buoy's counted (zero-crossing) wave height; see the Scoring the
+      # Forecasts page.
+      wave_height: {source: HTSGW, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 3, typeOfFirstFixedSurface: 1}, unit_in_file: m, unit: m}
+      # Peak wave period (10-0-34). How RDWPS computes it is unverified.
+      wave_period_peak: {source: PWPER, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 34, typeOfFirstFixedSurface: 1}, unit_in_file: s, unit: s}

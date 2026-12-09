@@ -21,6 +21,7 @@ from ingest.extract import (
     locate_for_run,
 )
 from ingest.models import file_name, load_models
+from ingest.params import load_param_map
 
 RUN = datetime(2026, 10, 28, 12, tzinfo=timezone.utc)
 MODELS = load_models()
@@ -140,6 +141,32 @@ def test_hrdps_cells_are_refused_on_the_wave_grid(hrdps_cells):
     # 2540 x 1290 grid, RDWPS files are 2536 x 1286.
     with pytest.raises(ExtractError, match="grid is"):
         extract_run(RDWPS, RUN, hrdps_cells, [24])
+
+
+@need_real_files
+def test_wrong_grib_codes_are_refused(rdwps_cells):
+    # param_map says wave_height is 10-0-3; claim it's 10-0-34 (peak
+    # period) instead. The real HTSGW file doesn't match, so the run is
+    # refused: a file named one thing but holding another never gets in.
+    params = load_param_map()["RDWPS"]
+    hs = params.scalars[0]
+    wrong = dataclasses.replace(
+        hs, field=dataclasses.replace(hs.field, grib=tuple(
+            (k, 34 if k == "parameterNumber" else v) for k, v in hs.field.grib)))
+    with pytest.raises(ExtractError, match="parameterNumber is 3, expected 34"):
+        extract_run(RDWPS, RUN, rdwps_cells, [24], dataclasses.replace(params, scalars=(wrong,)))
+
+
+@need_real_files
+def test_swapped_u_and_v_are_refused(hrdps_cells):
+    # u read from the VGRD file and v from UGRD: speeds would look fine.
+    # The GRIB codes say otherwise, so the run is refused.
+    params = load_param_map()["HRDPS"]
+    w = params.wind
+    swapped = dataclasses.replace(
+        w, u=dataclasses.replace(w.u, source="VGRD"), v=dataclasses.replace(w.v, source="UGRD"))
+    with pytest.raises(ExtractError, match="GRIB codes don't match"):
+        extract_run(HRDPS, RUN, hrdps_cells, [24], dataclasses.replace(params, wind=swapped))
 
 
 @need_real_files

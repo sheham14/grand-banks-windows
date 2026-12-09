@@ -2,23 +2,31 @@
 
 For every lead hour of a run, this reads the model's files, picks out
 the value at each site's grid cell (found by sitegrid.py), and returns
-one record per site, hour and variable:
+one record per site, hour and variable.
+
+WHICH files hold what is not written here: config/param_map.yaml says it
+for every model (read through ingest/params.py), e.g.
 
     HRDPS  UGRD + VGRD  -> wind_speed (m/s), wind_direction (degrees, "from")
            WDIR         -> not stored: ECCC's own direction, used as the answer key
     RDWPS  HTSGW        -> wave_height (m)
            PWPER        -> wave_period_peak (s)
 
-The records match the columns of step 7's point_forecasts table. Saving
-them, and running this automatically for each new run, is step 7.
+So this file has no model names in it (changed Dec 9, Phase 2a step 2;
+until then the table above was a dictionary here).
+
+Every file is checked before its numbers are used: its unit, its grid
+size, and its GRIB codes (what the field is and at which level) must be
+what param_map.yaml says. A file named UGRD that holds something else,
+or u and v swapped, refuses the run.
 
 Wind, step by step (the same as notebooks/02-wind-rotation-check.ipynb):
   1. Read u and v at the cell.
   2. If the files say u/v follow the grid (uvRelativeToGrid = 1), turn
      them to true east/north by the cell's tilt (wind.rotate_to_earth).
   3. Work out speed and direction.
-  4. Compare the direction with ECCC's WDIR at the same cell. A gap of
-     more than 5 degrees refuses the whole run.
+  4. If the model has a direction field to check against (HRDPS's WDIR),
+     compare. A gap of more than 5 degrees refuses the whole run.
 
 Why so strict about WDIR: a rotation bug leaves every speed correct and
 every direction wrong (46 degrees here; 92 with the tilt's sign flipped),
@@ -29,12 +37,12 @@ degrees is far above honest rounding and far below any real bug.
 A trap this avoids: ECCC sets uvRelativeToGrid = 1 in EVERY HRDPS file,
 WDIR and WIND included, but WDIR is already measured from true north (its
 unit is "Degree true"). The flag only means something for a u/v pair, so
-it's read from UGRD and VGRD only. Rotating everything that carries the
-flag would rotate WDIR too and break the check meant to catch rotation bugs.
+it's read from the u and v files only. Rotating everything that carries
+the flag would rotate WDIR too and break the check meant to catch rotation bugs.
 
 What it does with problems:
-  - wrong unit, wrong grid size, direction off  -> ExtractError: refuse the run
-  - a missing file, or no value at a cell       -> skip that value, log it.
+  - wrong unit, grid size or GRIB codes, direction off -> ExtractError: refuse the run
+  - a missing file, or no value at a cell              -> skip that value, log it.
     Never filled in: a gap stays a gap.
 
 Speed: the files use JPEG 2000 compression, which can only be decoded
@@ -54,27 +62,17 @@ from pathlib import Path
 
 import eccodes
 
-from ingest.models import ModelConfig, Variable, check_run_time, file_name, load_models
+from ingest.models import ModelConfig, check_run_time, file_name, load_models
+from ingest.params import GRIB_KEYS, Field, ModelParams, Scalar, load_param_map
 from ingest.sitegrid import SiteCell, load_sites, locate_sites
 from ingest.wind import angle_between, direction_from, ms_to_knots, rotate_to_earth, speed
 
 log = logging.getLogger("ingest.extract")
 
-# What we read and what we call it. Phase 2a moves this into
-# config/param_map.yaml, next to GFS's names for the same things.
-#   ECCC name: (our name, unit the file must declare, unit we store)
-# Units in files are written the way ecCodes writes them ("m s**-1" = m/s).
-SCALARS = {
-    "HTSGW": ("wave_height", "m", "m"),       # significant wave height
-    "PWPER": ("wave_period_peak", "s", "s"),  # peak wave period
-}
-WIND_U = "UGRD"
-WIND_V = "VGRD"
-WIND_CHECK = "WDIR"
-UNIT_WIND_IN_FILE = "m s**-1"
-UNIT_DIRECTION_IN_FILE = "Degree true"  # clockwise from TRUE north
+# The units wind is stored in. Fixed for every model: wind_speed and
+# wind_direction mean the same thing whichever model they came from.
 UNIT_WIND = "m/s"
-UNIT_DIRECTION = "degrees"              # where the wind comes FROM, 0-360
+UNIT_DIRECTION = "degrees"  # where the wind comes FROM, 0-360, from true north
 
 # The WDIR check: our direction may differ from ECCC's by at most this,
 # whenever the wind is at least MIN_SPEED_FOR_CHECK. Below that, wind
@@ -113,6 +111,7 @@ class _Points:
     units: str
     uv_relative_to_grid: int         # 1 = u/v follow the grid's own axes
     grid: tuple[int, int]            # (Ni, Nj)
+    codes: dict[str, int]            # GRIB codes (params.GRIB_KEYS), checked against param_map
 
 
 def extract_run(
@@ -120,34 +119,39 @@ def extract_run(
     run_time: datetime,
     cells: dict[str, SiteCell],
     lead_hours: list[int] | None = None,
+    params: ModelParams | None = None,
 ) -> list[PointValue]:
     """Every value at every site for one run (or only the given lead hours).
 
     cells: sitegrid.locate_sites() for THIS model's grid. Each model has
     its own grid, so HRDPS cells must never be used for RDWPS.
+    params: this model's entry in config/param_map.yaml; read from the
+    file if not given (tests pass their own to try out bad entries).
     Raises ExtractError if anything says the values can't be trusted.
     """
     check_run_time(model, run_time)
+    if params is None:
+        all_params = load_param_map()
+        if model.name not in all_params:
+            raise ExtractError(f"{model.name}: no entry in config/param_map.yaml, nothing to extract")
+        params = all_params[model.name]
     leads = model.lead_hours if lead_hours is None else tuple(lead_hours)
-    names = {v.name for v in model.variables}
-    has_wind = WIND_U in names and WIND_V in names
-    scalars = [v for v in model.variables if v.name in SCALARS]
-    if not has_wind and not scalars:
-        raise ExtractError(f"{model.name}: none of its variables is one we extract")
 
     out: list[PointValue] = []
-    worst_gap = 0.0  # largest WDIR gap seen, logged at the end as evidence
+    worst_gap = 0.0  # largest direction-check gap seen, logged at the end as evidence
     for lead in leads:
-        if has_wind:
-            values, gap = _wind_at(model, run_time, lead, cells, check=WIND_CHECK in names)
+        if params.wind:
+            values, gap = _wind_at(model, run_time, lead, cells, params)
             out += values
             worst_gap = max(worst_gap, gap)
-        for var in scalars:
-            out += _scalar_at(model, run_time, lead, cells, var)
+        for scalar in params.scalars:
+            out += _scalar_at(model, run_time, lead, cells, scalar)
 
     summary = f"{model.name} {run_time:%Y-%m-%d %HZ}: {len(out)} values, {len(cells)} sites, {len(leads)} hours"
-    if has_wind:
-        summary += f", worst WDIR gap {worst_gap:.2f} deg"
+    if params.wind and params.wind.check:
+        summary += f", worst {params.wind.check.source} gap {worst_gap:.2f} deg"
+    elif params.wind:
+        summary += ", wind direction unchecked (no answer key in this model)"
     log.info(summary)
     return out
 
@@ -178,32 +182,32 @@ def check_direction(ours: float, spd: float, eccc: float, where: str) -> float |
 
 
 def _wind_at(
-    model: ModelConfig, run_time: datetime, lead: int, cells: dict[str, SiteCell], check: bool
+    model: ModelConfig, run_time: datetime, lead: int, cells: dict[str, SiteCell], params: ModelParams
 ) -> tuple[list[PointValue], float]:
     """Wind speed and direction at every site for one lead hour.
 
-    Returns the values and the largest WDIR gap (0 if nothing was checked).
+    Returns the values and the largest direction-check gap (0 if nothing
+    was checked).
     """
+    wind = params.wind
     where = f"{model.name} {run_time:%Y-%m-%d %HZ} +{lead}h"
-    wanted = [WIND_U, WIND_V] + ([WIND_CHECK] if check else [])
-    files = {}
-    for name in wanted:
-        path = _path(model, name, run_time, lead)
+    wanted = [wind.u, wind.v] + ([wind.check] if wind.check else [])
+    files: dict[str, _Points] = {}
+    for field in wanted:
+        path = _path(model, field.source, run_time, lead)
         if not path.exists():
-            # Without u and v there's no wind; without WDIR it can't be
-            # checked, and unchecked directions aren't stored.
+            # Without u and v there's no wind; without the check field it
+            # can't be checked, and unchecked directions aren't stored
+            # for a model that has one.
             log.warning("%s: %s missing, no wind for this hour", where, path.name)
             return [], 0.0
-        files[name] = _read_points(path, cells)
+        files[field.source] = _read_points(path, cells)
+        _check_field(where, field, files[field.source], cells)
 
-    u_file, v_file = files[WIND_U], files[WIND_V]
-    for name, f in files.items():
-        expected = UNIT_DIRECTION_IN_FILE if name == WIND_CHECK else UNIT_WIND_IN_FILE
-        _expect(f"{where} {name} unit", f.units, expected)
-        _expect_grid(where, name, f, cells)
+    u_file, v_file = files[wind.u.source], files[wind.v.source]
     # u and v must agree on what their axes are, or the pair is nonsense.
     if u_file.uv_relative_to_grid != v_file.uv_relative_to_grid:
-        raise ExtractError(f"{where}: UGRD and VGRD disagree on uvRelativeToGrid")
+        raise ExtractError(f"{where}: {wind.u.source} and {wind.v.source} disagree on uvRelativeToGrid")
     grid_relative = bool(u_file.uv_relative_to_grid)
 
     out, worst = [], 0.0
@@ -213,12 +217,12 @@ def _wind_at(
             log.warning("%s: no wind value at %s's cell", where, site_id)
             continue
         spd, dirn = earth_wind(u, v, cell.tilt_deg, grid_relative)
-        if check:
-            eccc = files[WIND_CHECK].values[cell.index]
-            if eccc is None:
-                log.warning("%s: no WDIR at %s's cell, wind not stored", where, site_id)
+        if wind.check:
+            answer = files[wind.check.source].values[cell.index]
+            if answer is None:
+                log.warning("%s: no %s at %s's cell, wind not stored", where, wind.check.source, site_id)
                 continue
-            gap = check_direction(dirn, spd, eccc, f"{where} {site_id}")
+            gap = check_direction(dirn, spd, answer, f"{where} {site_id}")
             worst = max(worst, gap or 0.0)
         out.append(_value(model, run_time, lead, site_id, "wind_speed", spd, UNIT_WIND))
         out.append(_value(model, run_time, lead, site_id, "wind_direction", dirn, UNIT_DIRECTION))
@@ -226,18 +230,16 @@ def _wind_at(
 
 
 def _scalar_at(
-    model: ModelConfig, run_time: datetime, lead: int, cells: dict[str, SiteCell], var: Variable
+    model: ModelConfig, run_time: datetime, lead: int, cells: dict[str, SiteCell], scalar: Scalar
 ) -> list[PointValue]:
     """One plain value (e.g. wave height) at every site for one lead hour."""
     where = f"{model.name} {run_time:%Y-%m-%d %HZ} +{lead}h"
-    our_name, unit_in_file, unit = SCALARS[var.name]
-    path = _path(model, var.name, run_time, lead)
+    path = _path(model, scalar.field.source, run_time, lead)
     if not path.exists():
         log.warning("%s: %s missing, skipped", where, path.name)
         return []
     f = _read_points(path, cells)
-    _expect(f"{where} {var.name} unit", f.units, unit_in_file)
-    _expect_grid(where, var.name, f, cells)
+    _check_field(where, scalar.field, f, cells)
 
     out = []
     for site_id, cell in cells.items():
@@ -245,9 +247,9 @@ def _scalar_at(
         if value is None:
             # sitegrid picked a cell with data, so this shouldn't happen;
             # if it does (e.g. a mask that changes over time), it's a gap.
-            log.warning("%s: no %s value at %s's cell", where, var.name, site_id)
+            log.warning("%s: no %s value at %s's cell", where, scalar.field.source, site_id)
             continue
-        out.append(_value(model, run_time, lead, site_id, our_name, value, unit))
+        out.append(_value(model, run_time, lead, site_id, scalar.name, scalar.convert(value), scalar.unit))
     return out
 
 
@@ -290,9 +292,26 @@ def _read_points(path: Path, cells: dict[str, SiteCell]) -> _Points:
                 units=eccodes.codes_get(handle, "units"),
                 uv_relative_to_grid=eccodes.codes_get(handle, "uvRelativeToGrid"),
                 grid=(eccodes.codes_get(handle, "Ni"), eccodes.codes_get(handle, "Nj")),
+                # Read as numbers (ktype=int): ecCodes' text for
+                # typeOfFirstFixedSurface is "sfc" for both the surface
+                # (1) and height above ground (103), so text can't tell
+                # 10 m wind from a surface field.
+                codes={k: eccodes.codes_get(handle, k, ktype=int) for k in GRIB_KEYS},
             )
         finally:
             eccodes.codes_release(handle)  # see gribcheck._read_single_header
+
+
+def _check_field(where: str, field: Field, f: _Points, cells: dict[str, SiteCell]) -> None:
+    """Refuse the run unless the file holds what param_map.yaml says it does."""
+    _expect(f"{where} {field.source} unit", f.units, field.unit_in_file)
+    wrong = field.mismatches(f.codes)
+    if wrong:
+        raise ExtractError(
+            f"{where} {field.source}: GRIB codes don't match config/param_map.yaml "
+            f"({'; '.join(wrong)}). The file holds a different field or level than its name says."
+        )
+    _expect_grid(where, field.source, f, cells)
 
 
 def _expect(what: str, actual, expected) -> None:
