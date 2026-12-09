@@ -119,3 +119,30 @@ def test_message_length_must_match_its_header():
     u, v, _ = _two_messages()
     with pytest.raises(FetchError, match="GRIB says"):
         check_message(u + v, IndexEntry(588, 0, None, "UGRD:10 m above ground"))
+
+
+def test_backfill_survives_a_network_blip(monkeypatch):
+    # The Dec 9 failure: "connection reset by peer" mid-backfill stopped
+    # everything. Now a failing run is retried, then skipped, and the
+    # runs after it still happen.
+    import urllib.error
+    from types import SimpleNamespace
+    from ingest import s3fetch
+
+    calls = []
+
+    def fake_fetch(model, run_time, now, recorded):
+        calls.append(run_time)
+        if run_time.hour == 0:
+            raise urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        return "moved in 363 files"
+
+    monkeypatch.setattr(s3fetch, "fetch_run", fake_fetch)
+    monkeypatch.setattr(s3fetch, "_wait_for_room", lambda conn, model: None)
+    monkeypatch.setattr(s3fetch, "recorded_names", lambda conn, name: frozenset())
+    monkeypatch.setattr(s3fetch, "WAIT_SECONDS", 0)
+    model = SimpleNamespace(name="GFS", run_hours=(0, 6, 12, 18), backfill=s3fetch.timedelta(hours=20))
+    monkeypatch.setattr(s3fetch, "expected_run_times",
+                        lambda m, a, b: [datetime(2026, 11, 6, h, tzinfo=timezone.utc) for h in (0, 6)])
+    s3fetch.backfill(None, [model], datetime(2026, 11, 6, tzinfo=timezone.utc))
+    assert [c.hour for c in calls] == [0, 0, 0, 6]  # 3 tries at 00Z, then 06Z still fetched

@@ -90,6 +90,7 @@ TIMEOUT = 60        # seconds per request
 MAX_OLD_RUNS_ON_DISK = 8  # per model: about 1.2 GB for GFS
 MIN_FREE_GB = 5.0         # and never below this much free space
 WAIT_SECONDS = 30
+RETRIES = 3  # attempts per run in the backfill before skipping it
 
 
 class FetchError(Exception):
@@ -316,9 +317,24 @@ def backfill(conn: psycopg.Connection, models: list[ModelConfig], start: datetim
                  f"{runs[0]:%Y-%m-%d %HZ}", f"{runs[-1]:%Y-%m-%d %HZ}")
         for i, run_time in enumerate(runs, 1):
             _wait_for_room(conn, model)
-            recorded = recorded_names(conn, model.name)
-            result = fetch_run(model, run_time, datetime.now(timezone.utc), recorded)
-            log.info("%s %s (%d/%d): %s", model.name, f"{run_time:%Y-%m-%d %HZ}", i, len(runs), result)
+            label = f"{model.name} {run_time:%Y-%m-%d %HZ} ({i}/{len(runs)})"
+            # A network blip over hundreds of runs is to be expected (the
+            # first backfill stopped at run 37 on "connection reset by
+            # peer", Dec 9). Try a run a few times; if it still fails,
+            # skip it and carry on. Re-running the backfill later fetches
+            # only what's missing, and staged files are reused.
+            for attempt in range(1, RETRIES + 1):
+                try:
+                    result = fetch_run(model, run_time, datetime.now(timezone.utc),
+                                       recorded_names(conn, model.name))
+                    log.info("%s: %s", label, result)
+                    break
+                except (FetchError, urllib.error.URLError, OSError) as e:
+                    log.warning("%s: attempt %d of %d failed: %s", label, attempt, RETRIES, e)
+                    if attempt < RETRIES:
+                        time.sleep(WAIT_SECONDS)
+            else:
+                log.warning("%s: skipped; re-run the backfill later to fetch it", label)
 
 
 def _wait_for_room(conn: psycopg.Connection, model: ModelConfig) -> None:
