@@ -1,0 +1,116 @@
+# Verification rules: how forecasts are scored against buoy observations
+# (Phase 2a, build step 5). ingest/verify.py reads this; the hour-matching
+# rule itself is the obs_on_the_hour view in db/init/007_verification.sql.
+#
+# The design was reviewed by an independent agent on Dec 9 before it was
+# built; the choices below say which of its points they answer.
+
+# Only forecasts valid more than this long ago are scored. Buoy values
+# can still change for about 48 h (SmartAtlantic is re-fetched for 48 h,
+# SWOB for a day, and QC re-runs with 12 h of neighbours), so a score
+# computed tonight won't shift tomorrow.
+settle_hours: 48
+
+# Besides the score since the start, a score over just the most recent
+# days, so a model getting better or worse isn't buried in the average.
+recent_days: 14
+
+# Which QC verdicts count (ingest/obsqc.py). "unchecked" is St. John's,
+# whose source has no quality flags; the two sites are never pooled.
+# Suspect values aren't scored but are counted (n_excluded_qc).
+qc_counted: [ok, unchecked]
+
+# Lead-time buckets in hours, both ends included, so lead 24 is in
+# exactly one bucket. Lead 0 is reported apart as "analysis": it's the
+# model's picture of the start time, partly built FROM observations, so
+# scoring it as a forecast would flatter every model.
+lead_buckets:
+  - [1, 24]
+  - [25, 48]
+  - [49, 72]
+  - [73, 96]
+  - [97, 120]
+
+# Wind direction means little in near-calm air: those hours are skipped.
+direction:
+  calm_below_ms: 3
+
+# Peak period jumps between wave systems (swell vs local wind sea), so a
+# single average hides what happened. Besides bias/MAE/RMSE:
+period:
+  min_wave_height_m: 0.5    # skipped below this: in near-flat seas the "peak" is noise
+  within_fraction: 0.15     # share of pairs within 15% of the buoy
+  flip_s: 4                 # a miss bigger than this = probably the other wave system
+
+# Scaling buoy wind from the anemometer height to the models' 10 m.
+# Wind speeds up with height because the sea surface drags on it; in
+# NEUTRAL air the increase follows the log of height:
+#     factor = ln(10 / z0) / ln(height / z0)
+# z0 is the sea's "roughness length": 0.2 mm is typical of open sea in
+# moderate wind, giving 1.068 for a 5 m anemometer (10 m/s at 5 m is
+# about 10.7 at 10 m). It's a fixed factor on purpose: real air is often
+# not neutral (at 44139, about half the hours are unstable, when the
+# true factor is nearer 1.02-1.05), and waves shelter a 5 m sensor in
+# high seas. So "raw" (as measured) is what models are ranked on, and
+# "neutral_10m" is labelled an estimate, roughly +-5-10%.
+# Only sites with a known anemometer height (sites.yaml) get it.
+wind_height:
+  model_height_m: 10
+  roughness_m: 0.0002
+
+# Slices of the wind-speed pairs, to show WHEN a model is biased (sample
+# "all", since the start only).
+subsets:
+  # Air minus sea temperature, degC (44139's own sensors): below -this
+  # is unstable, above +this stable, between neutral.
+  stability_deg_c: 1.0
+  # Observed wind speed bins, m/s; the last bin is open-ended (15+).
+  obs_speed_bins_ms: [0, 5, 10, 15]
+
+# Which models are compared head to head, on their common pairs (same
+# site, run time and lead hour, buoy value present). Pairwise, because
+# no model forecasts both wind and waves. HRDPS and RDWPS stop at 48 h,
+# so the comparison covers leads 1-48 only; GFS's longer leads appear in
+# the "all" sample.
+comparisons:
+  - models: [HRDPS, GFS]
+    variables: [wind_speed, wind_direction]
+  - models: [RDWPS, GFSWAVE]
+    variables: [wave_height, wave_period_peak]
+
+# The verification sites: which forecast variable is scored against which
+# observed variable. Each site's buoy source is its primary_source in
+# sites.yaml. Forecast-only sites (Nickerson Bank, WSP Grand Banks) have
+# no live buoy, so they aren't here.
+sites:
+  banquereau_bank:
+    variables:
+      wind_speed: wind_speed
+      wind_direction: wind_direction
+      wave_height: wave_height              # spectral Hm0, what models forecast
+      wave_period_peak: wave_period_peak
+    compare: true
+  st_johns_smartatlantic:
+    variables:
+      wind_speed: wind_speed                # raw only: anemometer height unknown
+      wind_direction: wind_direction        # converted from magnetic north (inferred)
+      wave_height: wave_height_unspecified  # spectral or counted not stated
+    # Not used to rank models: a coastal buoy in a sheltered bay scores
+    # the location as much as the model.
+    compare: false
+    skip_models:
+      GFS: >-
+        nearest GFS sea point is 12.3 km offshore in open water; the buoy is in
+        the sheltered approach to St. John's harbour (same reason as GFS-Wave)
+    not_scored_variables:
+      wave_period_peak: the buoy reports no peak period (only the largest single wave's period)
+    note: coastal buoy; scores measure the location as much as the model
+
+# Shown with every set of scores, wherever they appear.
+caveats:
+  - "Two buoys only: one offshore (44139 Banquereau Bank) and one coastal (St. John's)."
+  - "A small sample: about six weeks of autumn data. Hourly errors persist for a day or more and each hour is forecast by several runs, so the real number of independent cases is far below n_pairs; differences of a few tenths of a m/s between models are within noise."
+  - "Buoy wind at 44139 is measured at 5 m; models forecast 10 m. Ranking uses the raw 5 m value; the 10 m figure is a neutral-air estimate, roughly +-5-10%."
+  - "Model values are instantaneous; buoy values are 10-20 minute averages."
+  - "St. John's: no quality flags from the source, wave height type not stated, wind direction converted from magnetic north on inferred evidence."
+  - "A learning project, not a safety tool."
