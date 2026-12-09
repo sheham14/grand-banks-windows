@@ -1,6 +1,6 @@
 # What a complete run of each model contains (build step 5, piece 2).
 #
-# These are facts about ECCC's models, not about our code, so they live
+# These are facts about the models, not about our code, so they live
 # here. ingest/models.py reads this file and works out the exact list of
 # filenames each run should have.
 #
@@ -15,6 +15,7 @@
 models:
   HRDPS:
     description: High Resolution Deterministic Prediction System (weather, 2.5 km)
+    producer: MSC   # Meteorological Service of Canada, as in the filename
     # Runs start at these UTC hours every day.
     run_hours: [0, 6, 12, 18]
     # Forecast hours published per run. "last" is included, so 0 to 48 is
@@ -55,6 +56,7 @@ models:
 
   RDWPS:
     description: Regional Deterministic Wave Prediction System (waves, national 2.5 km domain)
+    producer: MSC
     run_hours: [0, 6, 12, 18]
     lead_hours: {first: 0, last: 48, step: 1}
     grid: RLatLon0.0225
@@ -80,3 +82,68 @@ models:
     variables:
       - {name: HTSGW, level: Sfc}  # significant wave height, at the sea surface
       - {name: PWPER, level: Sfc}  # peak wave period, at the sea surface
+
+  # --- NOAA, from AWS (Phase 2a, added Dec 9) ------------------------------
+  # No push feed: ingest/s3fetch.py checks the bucket every 5 minutes for
+  # runs whose last lead hour is published, downloads only our fields by
+  # byte range (using each file's .idx), saves each as its own file named
+  # like ECCC's, and moves a run into `folder` only once it's whole. From
+  # there the scan, store and cleanup treat it like any other model.
+  # Facts below checked Dec 9 (research notes, section 13).
+
+  GFS:
+    description: NOAA Global Forecast System (weather, 0.25 degree)
+    producer: NOAA
+    run_hours: [0, 6, 12, 18]
+    # Hourly to 120 h (5 days), then 3-hourly; we take the hourly part.
+    # Longer than ECCC's 48 h on purpose: Phase 3 plans windows days ahead.
+    lead_hours: {first: 0, last: 120, step: 1}
+    grid: LatLon0.25
+    folder: data/raw/gfs
+    # One lead hour's file; its index is the same URL + ".idx".
+    # {run:%Y%m%d} = run date, {run:%H} = run hour, {lead:03d} = lead hour.
+    s3_url: "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.0p25.f{lead:03d}"
+    # The 12Z Dec 8 run was written from +3h31m (hour 0) to +4h06m (hour
+    # 120). PROVISIONAL, one run observed.
+    late_after_hours: 5
+    give_up_after_hours: 8
+    # How far back the fetcher keeps looking for runs it hasn't got. Older
+    # runs only come in through a one-off backfill (python -m ingest.s3fetch
+    # --backfill-from ...); AWS keeps them for years.
+    backfill_hours: 20
+    # 1 day, not 5: AWS keeps every file, so a raw file can always be
+    # fetched again. Must still be longer than backfill_hours.
+    keep_raw_days: 1
+    # GFS has wind values over land too; LAND (1 = land, 0 = sea) keeps
+    # sites on sea points. St. John's nearest GFS point is land.
+    sea_mask: LAND
+    # `index`: the field and level exactly as the .idx line writes them.
+    # Matched whole: "UGRD:10 m" alone would also match "UGRD:10 mb", a
+    # pressure level high in the atmosphere.
+    variables:
+      - {name: UGRD, level: AGL-10m, index: "UGRD:10 m above ground"}  # u wind (earth-relative), 10 m
+      - {name: VGRD, level: AGL-10m, index: "VGRD:10 m above ground"}  # v wind (earth-relative), 10 m
+      - {name: LAND, level: Sfc, index: "LAND:surface"}                # land-sea mask, for sitegrid only
+
+  GFSWAVE:
+    description: NOAA GFS-Wave, WAVEWATCH III (waves, global 1/6 degree)
+    producer: NOAA
+    run_hours: [0, 6, 12, 18]
+    lead_hours: {first: 0, last: 120, step: 1}
+    # 1/6 degree. The plan's Atlantic grid (atlocn.0p16) has no data at
+    # any of our sites; global.0p16 does (research notes, section 13).
+    grid: LatLon0.167
+    folder: data/raw/gfswave
+    s3_url: "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{run:%Y%m%d}/{run:%H}/wave/gridded/gfswave.t{run:%H}z.global.0p16.f{lead:03d}.grib2"
+    late_after_hours: 5
+    give_up_after_hours: 8
+    backfill_hours: 20
+    keep_raw_days: 1
+    skip_sites:
+      st_johns_smartatlantic: >-
+        nearest GFS-Wave sea point is 11.4 km offshore in open water; the buoy sits
+        in the sheltered harbour approach, so the comparison would measure the
+        location, not the model
+    variables:
+      - {name: HTSGW, level: Sfc, index: "HTSGW:surface"}  # significant wave height
+      - {name: PERPW, level: Sfc, index: "PERPW:surface"}  # PEAK wave period, despite its GRIB name

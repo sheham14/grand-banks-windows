@@ -10,7 +10,7 @@ It ties the earlier pieces together:
     db.py         record it               -> runs, run_files
     status.py     complete / late / ...   -> runs.status, missing runs found
     fallback.py   fetch what's missing    -> by known name, never a listing
-    cleanup.py    delete old raw files    -> once an hour, extracted runs only
+    cleanup.py    delete old raw files    -> every 10 min, extracted runs only
 
 Why a separate loop instead of a hook inside sr3: files from sr3 and,
 later, from the fallback (piece 6) land in the same folders, so one code
@@ -46,9 +46,12 @@ from ingest.status import update_statuses
 
 log = logging.getLogger("ingest.scan")
 
-# How often the main loop runs the raw-file cleanup. Hourly is plenty:
-# runs arrive every 6 hours, and they wait 5 days before they're due.
-CLEANUP_EVERY_SECONDS = 3600
+# How often the main loop runs the raw-file cleanup: every 10 minutes
+# (hourly until Dec 9, which was plenty for ECCC's runs alone). A GFS backfill adds an old
+# run every few minutes, each deletable as soon as it's extracted, so an
+# hourly cleanup would let them pile up. A pass is a few queries and,
+# now and then, deleting a run's files by name: cheap.
+CLEANUP_EVERY_SECONDS = 600
 
 # Names we've already warned about, so a file that keeps failing is
 # logged once, not every minute. Piece 6 will deal with such files
@@ -71,7 +74,11 @@ def run_pass(
     new = scan_once(conn, models)
     for model in models.values():
         for run_time, missing in update_statuses(conn, model, now):
-            fallback.attempt(model, run_time, missing, now)
+            # Only Datamart models have a fallback. NOAA models' missing
+            # files are fetched by ingest/s3fetch.py, which keeps trying
+            # on its own; asking ECCC for a GFS file would just 404.
+            if model.datamart_path:
+                fallback.attempt(model, run_time, missing, now)
     return new
 
 

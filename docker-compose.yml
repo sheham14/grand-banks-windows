@@ -8,6 +8,8 @@
 #   ingest      checks and records downloaded files, runs the fallback,
 #               deletes raw files of old extracted runs
 #   store       extracts each finished run at our sites into point_forecasts
+#   s3fetch     downloads GFS and GFS-Wave fields from NOAA's AWS bucket
+#               into data/raw/gfs and data/raw/gfswave (no push feed)
 #   api         the meteogram page and its API, at http://localhost:8000
 #
 # On the laptop, start only what's safe: `docker compose up -d db api`.
@@ -127,6 +129,29 @@ services:
     volumes:
       # Read-only: this job only reads GRIB files, so it can't damage them.
       - ./data:/app/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # GFS and GFS-Wave from AWS (Phase 2a). NOAA has no push feed like
+  # ECCC's, so this checks the bucket every 5 minutes and downloads only
+  # our fields by byte range. Its files then go through the ingest and
+  # store jobs like ECCC's. The one-off backfill runs in its own
+  # container from the same image:
+  #   docker compose run --rm s3fetch python -m ingest.s3fetch --backfill-from 2026-10-28T18
+  s3fetch:
+    build: .
+    image: gbw-pipeline
+    restart: unless-stopped
+    user: "1000:1000"
+    command: python -m ingest.s3fetch
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+    volumes:
+      # Read-write: it saves downloads here.
+      - ./data:/app/data
     depends_on:
       db:
         condition: service_healthy

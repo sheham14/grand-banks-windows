@@ -62,3 +62,28 @@ models:
       wave_height: {source: HTSGW, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 3, typeOfFirstFixedSurface: 1}, unit_in_file: m, unit: m}
       # Peak wave period (10-0-34). How RDWPS computes it is unverified.
       wave_period_peak: {source: PWPER, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 34, typeOfFirstFixedSurface: 1}, unit_in_file: s, unit: s}
+
+  # --- NOAA (added Dec 9). Codes checked on the Dec 8 12Z, hour 6 files.
+
+  GFS:
+    wind:
+      # Earth-relative (uvRelativeToGrid 0, flag 48), so never rotated.
+      # No check: GFS has no direction field to use as an answer key.
+      # The GRIB codes below are the safeguard instead: they catch the
+      # realistic failures (wrong message picked from the index, u and v
+      # swapped). On a plain lat-lon grid there's no rotation to get wrong.
+      u: {source: UGRD, grib: {discipline: 0, parameterCategory: 2, parameterNumber: 2, typeOfFirstFixedSurface: 103, level: 10}, unit_in_file: "m s**-1"}
+      v: {source: VGRD, grib: {discipline: 0, parameterCategory: 2, parameterNumber: 3, typeOfFirstFixedSurface: 103, level: 10}, unit_in_file: "m s**-1"}
+    # LAND is downloaded for sitegrid's sea mask only; nothing is stored from it.
+
+  GFSWAVE:
+    scalars:
+      # Spectral significant wave height, like RDWPS's HTSGW. "Surface"
+      # is written as level 1 here (RDWPS: 0), hence no level check.
+      wave_height: {source: HTSGW, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 3, typeOfFirstFixedSurface: 1}, unit_in_file: m, unit: m}
+      # GRIB calls 10-0-11 "primary wave mean period", but NOAA's WAVEWATCH
+      # III writes the PEAK period there (traced in its source, research
+      # notes section 12). So it maps to the same variable as RDWPS's
+      # PWPER (10-0-34): same quantity, different code. That's exactly the
+      # kind of thing this table is for.
+      wave_period_peak: {source: PERPW, grib: {discipline: 10, parameterCategory: 0, parameterNumber: 11, typeOfFirstFixedSurface: 1}, unit_in_file: s, unit: s}
