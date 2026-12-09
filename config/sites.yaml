@@ -7,6 +7,16 @@
 #   forecast      we produce forecasts here; no live observations to check against
 #   verification  a live buoy we score forecasts against. Scoring is Phase 2a;
 #                 forecasts are stored from now on so it starts with history.
+#
+# Buoy sites (Phase 2a, step 4) also say where their observations come from:
+#   buoy_id                 ECCC/WMO number, as in SWOB files and NDBC's URLs
+#   erddap_dataset          a SmartAtlantic ERDDAP dataset instead
+#   primary_source          the ONE source scored against (config/obs_map.yaml);
+#                           others for the same buoy are cross-checks only, so
+#                           no report is counted twice
+#   anemometer_height_m     sensor height above the sea, stored with every wind
+#                           value; left out where it isn't known, never guessed
+#   anemometer_height_source  where that number comes from
 
 sites:
   - id: nickerson_bank
@@ -15,6 +25,10 @@ sites:
     lon: -53.39
     role: forecast
     buoy_id: "44251"
+    # If it ever comes back on station, its SWOB files are parsed automatically.
+    primary_source: eccc_swob
+    anemometer_height_m: 5
+    anemometer_height_source: ECCC buoy page and NDBC (6 m NOMAD and 3 m discus both at 5 m), research notes section 6
     note: ECCC buoy, silent as of 2026-10-26, so no live verification here.
 
   - id: wsp_grand_banks
@@ -32,6 +46,9 @@ sites:
     lon: -57.103333
     role: verification
     buoy_id: "44139"
+    primary_source: eccc_swob   # NDBC's copy is the cross-check
+    anemometer_height_m: 5
+    anemometer_height_source: ECCC buoy page and NDBC (6 m NOMAD and 3 m discus both at 5 m), research notes section 6; the SWOB files' own wnd_snsr_vert_disp is missing in all of them
     note: ECCC moored buoy, reporting hourly. 379 km from Nickerson Bank and 582 km from the WSP site, so not on the Grand Banks themselves.
 
   - id: st_johns_smartatlantic
@@ -42,8 +59,10 @@ sites:
     lat: 47.56716
     lon: -52.630578
     role: verification
-    # Not read by any code yet (like buoy_id above); the buoy parser in
-    # Phase 2a step 4 will use it. Query it at www.smartatlantic.ca/erddap:
+    # Query it at www.smartatlantic.ca/erddap (config/obs_map.yaml):
     # CIOOS Atlantic redirects data requests there.
     erddap_dataset: SMA_st_johns
+    primary_source: smartatlantic_erddap
+    # No anemometer_height_m: SmartAtlantic doesn't publish it (checked
+    # 2026-12-09). Find it before step 5 adjusts this buoy's wind to 10 m.
     note: SmartAtlantic buoy at the St. John's harbour approach, reporting half-hourly. Coastal, so not comparable with the offshore sites. Nearest RDWPS point is sea, 0.83 km away (hand check 2026-11-05). 138 km from Nickerson Bank, 132 km from the WSP site.

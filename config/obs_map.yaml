@@ -1,0 +1,141 @@
+# Observation mapping: which field of each buoy source is which of OUR
+# variables, and the quality rules (Phase 2a, build step 4).
+#
+# The partner of param_map.yaml. Models and buoys use different names
+# for the same quantity (ECCC's SWOB says avg_wnd_spd_pst10mts, in km/h;
+# SmartAtlantic says wind_spd_avg, in m s-1); this table turns them all
+# into the names and units point_forecasts uses, so step 5 can line them
+# up. ingest/observations.py reads it; ingest/params.py's CONVERSIONS is
+# the shared list of unit conversions.
+#
+# Every field:
+#   variable        our name
+#   unit_in_file    the unit the source writes; checked in every file
+#   unit            the unit we store (must be a known conversion)
+#   window_minutes  how long the value is averaged over, ending at the
+#                   report time; only where the source documents it
+#   wind_sensor     true = it comes from an anemometer, so the site's
+#                   anemometer height (sites.yaml) is stored with it
+#
+# Facts behind each source: research notes, section 14.
+
+sources:
+  # ECCC moored buoys, the SWOB-ML files sr3 saves hourly into data/raw/swob.
+  # WM500 payload: reports at :05; wind averaged :55-:05 (10 min), waves
+  # :45-:05 (20 min) (ECCC SWOB-XML User Guide, section 5.18). Each
+  # element carries qa_summary, ECCC's quality flag (see qc below).
+  eccc_swob:
+    fields:
+      # Sensor 1; avg_wnd_spd_pst10mts and avg_wnd_dir_pst10mts equal
+      # sensor 1's values in every file we have.
+      avg_wnd_spd_pst10mts:   {variable: wind_speed,     unit_in_file: km/h, unit: m/s,     window_minutes: 10, wind_sensor: true}
+      avg_wnd_dir_pst10mts:   {variable: wind_direction, unit_in_file: "°",  unit: degrees, window_minutes: 10, wind_sensor: true}
+      # Sensor 2, kept to check the two against each other.
+      avg_wnd_spd_pst10mts_2: {variable: wind_speed_2,     unit_in_file: km/h, unit: m/s,     window_minutes: 10, wind_sensor: true}
+      avg_wnd_dir_pst10mts_2: {variable: wind_direction_2, unit_in_file: "°",  unit: degrees, window_minutes: 10, wind_sensor: true}
+      # Spectral Hm0: the same quantity models forecast. The fair one to score.
+      spetrl_sig_wave_hgt_pst20mts: {variable: wave_height,               unit_in_file: m, unit: m, window_minutes: 20}
+      # Counted (zero-crossing) H1/3: typically a few % lower. Kept for the
+      # consistency check and the comparison with NDBC's WVHT.
+      avg_sig_wave_hgt_pst20mts:    {variable: wave_height_zero_crossing, unit_in_file: m, unit: m, window_minutes: 20}
+      pk_wave_pd_pst20mts:          {variable: wave_period_peak,          unit_in_file: s, unit: s, window_minutes: 20}
+      # Mean period of the highest third of waves, counted wave by wave.
+      # Not scored (models give peak period); kept because it's what NDBC's
+      # DPD actually holds for this buoy (see below).
+      avg_sig_wave_pd_pst20mts:     {variable: wave_period_significant,   unit_in_file: s, unit: s, window_minutes: 20}
+      # Where the buoy actually is, for the off-station check.
+      crnt_buoy_lat:  {variable: buoy_latitude,  unit_in_file: "°", unit: degrees}
+      crnt_buoy_long: {variable: buoy_longitude, unit_in_file: "°", unit: degrees}
+
+  # SmartAtlantic's St. John's buoy, from its ERDDAP server. Rows at
+  # hh:00:01 and hh:30:01. No quality flags at all, and the averaging
+  # window isn't documented, so window_minutes is left out.
+  smartatlantic_erddap:
+    server: https://www.smartatlantic.ca/erddap
+    fields:
+      wind_spd_avg:  {variable: wind_speed,       unit_in_file: "m s-1",  unit: m/s,     wind_sensor: true}
+      # "Wind From Direction". Whether from TRUE or MAGNETIC north is
+      # unverified (about 18 degrees apart here): check before scoring direction.
+      wind_dir_avg:  {variable: wind_direction,   unit_in_file: degree,   unit: degrees, wind_sensor: true}
+      wind_spd2_avg: {variable: wind_speed_2,     unit_in_file: "m s-1",  unit: m/s,     wind_sensor: true}
+      wind_dir2_avg: {variable: wind_direction_2, unit_in_file: degree,   unit: degrees, wind_sensor: true}
+      # Spectral or counted isn't stated, so it gets its own name until
+      # it's confirmed; scoring it as model Hs would assume the answer.
+      wave_ht_sig:   {variable: wave_height_unspecified, unit_in_file: m, unit: m}
+      # Not taken: wave_period_max is the period of the largest single
+      # wave, not the peak period models give.
+      precise_lat:   {variable: buoy_latitude,  unit_in_file: degrees_north, unit: degrees}
+      precise_lon:   {variable: buoy_longitude, unit_in_file: degrees_east,  unit: degrees}
+
+  # NDBC's text copy of ECCC buoys, last 25 hours only (it can't be
+  # fetched later). Almost certainly the same reports as SWOB, relabelled
+  # to hh:00, so it's a CROSS-CHECK on our SWOB parsing, never scored
+  # (each site's primary_source in sites.yaml says what is). "MM" = missing.
+  ndbc_realtime2:
+    url: "https://www.ndbc.noaa.gov/data/realtime2/{buoy_id}.txt"
+    fields:
+      WSPD: {variable: wind_speed,                unit_in_file: m/s,  unit: m/s,     wind_sensor: true}
+      WDIR: {variable: wind_direction,            unit_in_file: degT, unit: degrees, wind_sensor: true}
+      WVHT: {variable: wave_height_zero_crossing, unit_in_file: m,    unit: m}
+      # NDBC calls DPD the "dominant wave period", but for 44139 it matches
+      # SWOB's avg_sig_wave_pd (within 0.5 s, its rounding, in 25 of 25
+      # hours on Dec 9), not the peak period (up to 2.8 s apart). So it's
+      # mapped to what it actually holds.
+      DPD:  {variable: wave_period_significant,   unit_in_file: sec,  unit: s}
+
+# Quality rules (ingest/obsqc.py). Our own judgment calls unless a source
+# is named; thresholds from an independent review on Dec 9. Change them
+# here and re-run the QC pass: verdicts are recomputed, raw values kept.
+qc:
+  # ECCC's qa_summary codes (SWOB-XML User Guide, section 4.5).
+  source_flags:
+    rejected: {-10: Suppressed, 0: Error, 10: Doubtful}
+    suspect:  {15: Suspect/Warning, 20: Inconsistent}
+    missing:  {-1: Missing}
+    ok:       {100: Acceptable/Passed}
+  # Physically possible range; outside = rejected.
+  ranges:
+    wind_speed: [0, 75]
+    wind_speed_2: [0, 75]
+    wind_direction: [0, 360]
+    wind_direction_2: [0, 360]
+    wave_height: [0, 25]
+    wave_height_zero_crossing: [0, 25]
+    wave_height_unspecified: [0, 25]
+    wave_period_peak: [1, 30]
+    wave_period_significant: [1, 30]
+  # The same value for this many hours or more = suspect (a stuck sensor).
+  # Per source, because what counts as "stuck" depends on how finely a
+  # source rounds. Set from 6 weeks of real data (Oct 28 to Dec 9): the
+  # longest unchanged runs were wind 1.5 h (SmartAtlantic) and under 3 h
+  # (SWOB, apart from one 4-report run at exactly 125 degrees), and waves
+  # 5 h (SWOB) and 4.5 h (SmartAtlantic) in steady calm seas, at 0.1 m
+  # rounding. So waves get 12 h, over twice the longest real calm (the
+  # review's first suggestion, 4 h, flagged 6% of all SWOB wave heights).
+  # NDBC isn't checked: it rounds to whole m/s and 10 degrees, so ordinary
+  # weather looks stuck, and it's only the cross-check.
+  flatline_hours:
+    eccc_swob:
+      wind_speed: 3
+      wind_direction: 3
+      wave_height: 12
+    smartatlantic_erddap:
+      wind_speed: 3
+      wind_direction: 3
+      wave_height_unspecified: 12
+  # A jump away from BOTH neighbouring reports (each within 2 h) by more
+  # than this, in the same direction = suspect (a one-report spike).
+  spike:
+    wind_speed: 8.0
+    wave_height: 1.5
+  # The two anemometers disagree = sensor 1's value is suspect.
+  anemometers:
+    speed_diff_ms: 1.5         # more than this many m/s apart...
+    speed_diff_fraction: 0.15  # ...and more than this fraction of the speed
+    direction_diff_deg: 30     # directions this far apart...
+    direction_min_speed_ms: 3  # ...when the wind is at least this strong
+  # Spectral Hm0 / counted H1/3 normally sits around 1.05; outside this = suspect.
+  hm0_over_h13: [0.85, 1.35]
+  # Further than this from the site's position in sites.yaml = the buoy is
+  # adrift or misreporting: the whole report is rejected.
+  off_station_km: 5

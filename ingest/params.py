@@ -38,6 +38,17 @@ CONVERSIONS: dict[tuple[str, str], Callable[[float], float]] = {
     ("m s**-1", "m/s"): lambda x: x,
     ("Degree true", "degrees"): lambda x: x,  # clockwise from true north
     ("K", "degC"): lambda x: x - 273.15,      # kelvin to Celsius
+    # Buoy sources (config/obs_map.yaml, Dec 9): the same units, each
+    # source writing them its own way, plus ECCC's km/h.
+    ("km/h", "m/s"): lambda x: x / 3.6,       # 36.0 km/h = 10.0 m/s
+    ("m s-1", "m/s"): lambda x: x,            # SmartAtlantic (CF style)
+    ("m/s", "m/s"): lambda x: x,              # NDBC
+    ("°", "degrees"): lambda x: x,            # SWOB
+    ("degree", "degrees"): lambda x: x,       # SmartAtlantic
+    ("degT", "degrees"): lambda x: x,         # NDBC: degrees from true north
+    ("degrees_north", "degrees"): lambda x: x,
+    ("degrees_east", "degrees"): lambda x: x,
+    ("sec", "s"): lambda x: x,                # NDBC
 }
 
 # The GRIB keys an entry may require. All are numbers. Limiting them to

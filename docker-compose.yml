@@ -10,6 +10,8 @@
 #   store       extracts each finished run at our sites into point_forecasts
 #   s3fetch     downloads GFS and GFS-Wave fields from NOAA's AWS bucket
 #               into data/raw/gfs and data/raw/gfswave (no push feed)
+#   observations  parses buoy observations (saved SWOB files, SmartAtlantic,
+#               NDBC) into the observations table, with quality checks
 #   api         the meteogram page and its API, at http://localhost:8000
 #
 # On the laptop, start only what's safe: `docker compose up -d db api`.
@@ -152,6 +154,26 @@ services:
     volumes:
       # Read-write: it saves downloads here.
       - ./data:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Buoy observations (Phase 2a, step 4), every 30 minutes: the SWOB files
+  # sr3-buoys saves, SmartAtlantic's ERDDAP server and NDBC's text copy,
+  # quality-checked into the observations table.
+  observations:
+    build: .
+    image: gbw-pipeline
+    restart: unless-stopped
+    user: "1000:1000"
+    command: python -m ingest.observations
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+    volumes:
+      # Read-only: it only reads the saved SWOB files.
+      - ./data:/app/data:ro
     depends_on:
       db:
         condition: service_healthy
