@@ -1,10 +1,12 @@
 """The web API and meteogram page (build step 8).
 
-Three addresses:
+The addresses:
 
     GET /                            the meteogram page (api/static/meteogram.html)
+    GET /verification                the verification tables (api/static/verification.html)
     GET /api/sites                   every site in config/sites.yaml
     GET /api/sites/{site_id}/latest  each model's newest good run at that site
+    GET /api/verification            the newest verification snapshot (step 5)
 
 FastAPI also writes interactive docs for the two /api addresses at /docs.
 
@@ -85,6 +87,12 @@ def page() -> FileResponse:
     return FileResponse(STATIC / "meteogram.html")
 
 
+@app.get("/verification", include_in_schema=False)
+def verification_page() -> FileResponse:
+    """The verification tables: how each model has scored at the buoys."""
+    return FileResponse(STATIC / "verification.html")
+
+
 @app.get("/api/sites")
 def sites() -> list[dict]:
     """Every site we forecast for, in config order, with its role
@@ -112,6 +120,40 @@ def latest(site_id: str, conn: psycopg.Connection = Depends(get_conn)) -> dict:
                  "role": site.role},
         "generated_at": _iso(now),
         "models": {name: _latest_run(conn, name, site_id, now) for name in MODELS},
+    }
+
+
+@app.get("/api/verification")
+def verification(conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """The newest nightly verification snapshot (ingest/verify.py), every row.
+
+    Rows come back as stored: errors are forecast minus observation in
+    the stored unit (m/s, degrees, m, s). The caveats and the "not
+    scored" list travel with the scores, so no page can show one without
+    the other. 404 until the first snapshot exists.
+    """
+    snap = conn.execute(
+        """SELECT id, computed_at, cutoff, config_hash, qc_counted, not_scored, caveats
+           FROM verification_snapshots ORDER BY computed_at DESC LIMIT 1"""
+    ).fetchone()
+    if snap is None:
+        raise HTTPException(404, "no verification snapshot yet")
+    snapshot_id, computed_at, cutoff, fingerprint, qc_counted, not_scored, caveats = snap
+    cur = conn.execute("SELECT * FROM verification_scores WHERE snapshot_id = %s", (snapshot_id,))
+    names = [d.name for d in cur.description]
+    rows = []
+    for values in cur.fetchall():
+        row = dict(zip(names, values))
+        del row["snapshot_id"]
+        for t in ("first_valid", "last_valid"):
+            row[t] = _iso(row[t]) if row[t] else None
+        rows.append(row)
+    return {
+        "snapshot": {"id": snapshot_id, "computed_at": _iso(computed_at), "cutoff": _iso(cutoff),
+                     "config_hash": fingerprint, "qc_counted": qc_counted},
+        "caveats": caveats,
+        "not_scored": not_scored,
+        "rows": rows,
     }
 
 

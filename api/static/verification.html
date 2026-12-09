@@ -1,0 +1,192 @@
+<!doctype html>
+<!--
+  The verification page (Phase 2a, build step 5): how each model has
+  scored against the buoys, from the newest nightly snapshot.
+
+  Deliberately bare: tables only, one file, no framework. The real
+  dashboard is Phase 5. All data comes from /api/verification
+  (api/main.py), which ingest/verify.py fills every night at 03:00 UTC.
+
+  Rules this page keeps:
+    - The caveats and the "not scored" list are shown ABOVE the numbers,
+      every time: the scores mean little without them.
+    - Values are shown in the stored SI units (m/s, degrees, m, s), as
+      scores usually are. Errors are forecast minus observation.
+    - Text from the API is inserted with textContent, never as HTML.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forecast Verification</title>
+<style>
+  /* The same colour roles as the meteogram page. */
+  :root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface: #fcfcfb; --text: #0b0b0b; --text-2: #52514e;
+    --grid: #e1e0d9; --warning: #fab219; --border: rgba(11, 11, 11, 0.10);
+    --good: #1f7a3a; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface: #1a1a19; --text: #f0efec; --text-2: #c3c2b7;
+      --grid: #2c2c2a; --border: rgba(255, 255, 255, 0.10); --good: #6cc785; --bad: #f08a80;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --text: #f0efec; --text-2: #c3c2b7;
+    --grid: #2c2c2a; --border: rgba(255, 255, 255, 0.10); --good: #6cc785; --bad: #f08a80;
+  }
+  body {
+    margin: 0 auto; max-width: 1000px; padding: 16px;
+    background: var(--page); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 2px; }
+  h2 { font-size: 16px; margin: 24px 0 4px; }
+  h3 { font-size: 14px; margin: 12px 0 4px; color: var(--text-2); font-weight: 600; }
+  .prototype, .meta, .key { color: var(--text-2); font-size: 13px; }
+  .warning {
+    border: 1px solid var(--border); border-left: 4px solid var(--warning);
+    background: var(--surface); padding: 8px 12px; margin: 8px 0; font-size: 13px;
+  }
+  .warning ul { margin: 4px 0; padding-left: 18px; }
+  select { font: inherit; padding: 4px 6px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 3px 10px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  .beats { color: var(--good); }
+  .loses { color: var(--bad); }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<h1>Forecast verification</h1>
+<p class="prototype"><strong>Prototype, not for operational decisions.</strong> · <a href="/">Meteogram</a></p>
+<p class="meta" id="meta">Loading…</p>
+
+<div class="warning" id="caveats"></div>
+<div class="warning" id="not-scored"></div>
+
+<label>Period <select id="period"></select></label>
+<p class="key">Errors are forecast minus buoy: bias + means the model forecasts too high.
+  MAE is the typical miss; RMSE weighs big misses more. "Persist." is the MAE of the no-skill forecast
+  "stays as the buoy measured at the run's start": <span class="beats">green</span> MAE beats it,
+  <span class="loses">red</span> doesn't. "Analysis" is lead 0, the model's starting picture, not a forecast.
+  "QC out": buoy reports quality control kept out.</p>
+
+<div id="tables"></div>
+
+<script>
+const LABELS = {
+  raw: "buoy value as measured",
+  neutral_10m: "buoy wind scaled to 10 m (neutral-air estimate, ±5–10%)",
+  all: "every pair each model has — date ranges can differ; don't rank models on this",
+  common: "head to head: only the run times and leads both models have",
+};
+
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+const fmt = (x, digits = 2) => (x === null || x === undefined ? "–" : x.toFixed(digits));
+const bucketOrder = b => (b === "analysis" ? -1 : parseInt(b, 10));
+
+async function main() {
+  const res = await fetch("/api/verification");
+  if (!res.ok) {
+    document.getElementById("meta").textContent =
+      res.status === 404 ? "No verification snapshot yet: the first one is computed at 03:00 UTC."
+                         : `Couldn't load scores (HTTP ${res.status}).`;
+    return;
+  }
+  const data = await res.json();
+  const s = data.snapshot;
+  document.getElementById("meta").textContent =
+    `Snapshot ${s.id}, computed ${s.computed_at}; forecasts valid before ${s.cutoff} ` +
+    `(48 h kept back while buoy values can still change). QC verdicts counted: ${s.qc_counted.join(", ")}. ` +
+    `Config ${s.config_hash}.`;
+
+  const caveats = document.getElementById("caveats");
+  caveats.append(el("strong", "Read this first"));
+  const ul = el("ul");
+  data.caveats.forEach(c => ul.append(el("li", c)));
+  caveats.append(ul);
+
+  const ns = document.getElementById("not-scored");
+  ns.append(el("strong", "Not scored"));
+  const ul2 = el("ul");
+  data.not_scored.forEach(n =>
+    ul2.append(el("li", `${n.site} · ${n.model} · ${n.variable}: ${n.reason}`)));
+  ns.append(ul2);
+
+  const periods = [...new Set(data.rows.map(r => r.period))].sort();
+  const picker = document.getElementById("period");
+  periods.forEach(p => picker.append(new Option(p.replaceAll("_", " "), p)));
+  picker.value = "since_start";
+  picker.onchange = () => render(data.rows, picker.value);
+  render(data.rows, picker.value);
+}
+
+function render(rows, period) {
+  const out = document.getElementById("tables");
+  out.replaceChildren();
+  const chosen = rows.filter(r => r.period === period && r.subset === "all");
+  // One table per site, variable, adjustment and sample.
+  const groups = new Map();
+  for (const r of chosen) {
+    const key = [r.site_id, r.variable, r.adjustment, r.sample].join("|");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  let site = null;
+  for (const [key, group] of [...groups].sort()) {
+    const [siteId, variable, adjustment, sample] = key.split("|");
+    if (siteId !== site) { site = siteId; out.append(el("h2", siteId)); }
+    const r0 = group[0];
+    const vs = r0.obs_variable !== variable ? ` vs buoy ${r0.obs_variable}` : "";
+    out.append(el("h3", `${variable}${vs} (${r0.unit}) · ${LABELS[adjustment]} · ${LABELS[sample]}`));
+    out.append(table(group));
+  }
+}
+
+function table(group) {
+  const isPeriod = group[0].variable.includes("period");
+  const head = ["Model", "Lead (h)", "n", "Days", "Bias", "MAE", "RMSE", "Median |e|", "Persist.", "QC out"];
+  if (isPeriod) head.push("Within 15%", "Flips >4 s");
+  const t = el("table");
+  const tr = el("tr");
+  head.forEach(h => tr.append(el("th", h)));
+  t.append(tr);
+  group.sort((a, b) => a.model.localeCompare(b.model) || bucketOrder(a.lead_bucket) - bucketOrder(b.lead_bucket));
+  for (const r of group) {
+    const row = el("tr");
+    const name = r.compared_with ? `${r.model} (vs ${r.compared_with})` : r.model;
+    row.append(el("td", name), el("td", r.lead_bucket), el("td", String(r.n_pairs)), el("td", String(r.n_days)),
+               el("td", fmt(r.bias)));
+    const beats = r.persistence_mae === null || r.mae === null ? undefined
+                : r.mae < r.persistence_mae ? "beats" : "loses";
+    row.append(el("td", fmt(r.mae), r.lead_bucket === "analysis" ? undefined : beats),
+               el("td", fmt(r.rmse)), el("td", fmt(r.median_ae)), el("td", fmt(r.persistence_mae)),
+               el("td", String(r.n_excluded_qc)));
+    if (isPeriod) {
+      row.append(el("td", r.within_fraction === null ? "–" : `${Math.round(r.within_fraction * 100)}%`),
+                 el("td", r.n_flips === null ? "–" : String(r.n_flips)));
+    }
+    row.title = `valid ${r.first_valid} to ${r.last_valid}; ${r.n_runs} runs, ${r.n_hours} distinct hours`;
+    t.append(row);
+  }
+  const wrap = el("div", undefined, "table-wrap");
+  wrap.append(t);
+  return wrap;
+}
+
+main();
+</script>
+</body>
+</html>

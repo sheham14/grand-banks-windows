@@ -198,3 +198,27 @@ def test_page_is_served(client):
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
     assert "Prototype, not for operational decisions." in res.text
+
+
+def test_verification_is_404_before_the_first_snapshot(client):
+    assert client.get("/api/verification").status_code == 404
+
+
+def test_verification_returns_newest_snapshot_with_caveats(client, conn):
+    from psycopg.types.json import Jsonb
+    for computed, label in (("2026-12-08T03:00Z", "old"), ("2026-12-09T03:00Z", "new")):
+        sid = conn.execute(
+            """INSERT INTO verification_snapshots (computed_at, cutoff, config_hash, qc_counted, not_scored, caveats)
+               VALUES (%s, %s::timestamptz - interval '48 hours', %s, '{ok}', %s, %s) RETURNING id""",
+            (computed, computed, label, Jsonb([]), Jsonb([f"{label} caveat"]))).fetchone()[0]
+        conn.execute(
+            """INSERT INTO verification_scores (snapshot_id, period, sample, site_id, model, variable,
+                   obs_variable, adjustment, subset, lead_bucket, unit, n_pairs, n_hours, n_runs, n_days,
+                   n_excluded_qc, bias)
+               VALUES (%s, 'since_start', 'all', 'banquereau_bank', 'HRDPS', 'wind_speed', 'wind_speed',
+                       'raw', 'all', '1-24', 'm/s', 10, 10, 1, 1, 0, 0.5)""", (sid,))
+    body = client.get("/api/verification").json()
+    assert body["snapshot"]["config_hash"] == "new"
+    assert body["caveats"] == ["new caveat"]  # the scores never travel without them
+    assert len(body["rows"]) == 1 and body["rows"][0]["bias"] == 0.5
+    assert "snapshot_id" not in body["rows"][0]

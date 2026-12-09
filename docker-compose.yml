@@ -12,6 +12,8 @@
 #               into data/raw/gfs and data/raw/gfswave (no push feed)
 #   observations  parses buoy observations (saved SWOB files, SmartAtlantic,
 #               NDBC) into the observations table, with quality checks
+#   verify      every night at 03:00 UTC, scores the forecasts against the
+#               buoys into verification_scores
 #   api         the meteogram page and its API, at http://localhost:8000
 #
 # On the laptop, start only what's safe: `docker compose up -d db api`.
@@ -174,6 +176,25 @@ services:
     volumes:
       # Read-only: it only reads the saved SWOB files.
       - ./data:/app/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Nightly verification (Phase 2a, step 5): at 03:00 UTC, scores every
+  # stored forecast against the buoys (ingest/verify.py). Database only,
+  # so no data folder. One-off runs and the text report:
+  #   docker compose exec verify python -m ingest.verify --once
+  #   docker compose exec verify python -m ingest.verify --report
+  verify:
+    build: .
+    image: gbw-pipeline
+    restart: unless-stopped
+    user: "1000:1000"
+    command: python -m ingest.verify
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
     depends_on:
       db:
         condition: service_healthy
