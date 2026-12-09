@@ -39,6 +39,12 @@ from dotenv import load_dotenv
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+
+# How long an incomplete run must go without a new file before it's
+# extracted (next_run_to_extract). Two scan passes are 2 minutes; 30
+# leaves room for a slow pass without delaying anything that matters.
+QUIET_MINUTES = 30
+
 def connect(dbname: str | None = None, read_only: bool = False) -> psycopg.Connection:
     """Open a connection to our Postgres, using the settings in .env.
 
@@ -239,20 +245,48 @@ def next_run_to_extract(
     outage the latest forecast is ready first and the backlog follows.
     "late" runs wait: the fallback is still fetching their files. Runs
     whose raw files were deleted are left out: they can't be extracted.
+
+    An incomplete run also waits until no file of it has been recorded
+    for QUIET_MINUTES (by our clock, run_files.recorded_at). An old run
+    counts as "incomplete" the moment its first file is recorded, because
+    it's long past its deadline; without the wait it could be extracted
+    while the rest of its files are still being recorded (a GFS backfill
+    does exactly that), and cleanup could delete its files before the
+    rest arrived. Complete runs don't wait: nothing more is coming.
     """
     return conn.execute(
         """
-        SELECT id, model, run_time FROM runs
+        SELECT id, model, run_time FROM runs r
         WHERE model = ANY(%s)
           AND status IN ('complete', 'incomplete')
           AND extracted_at IS NULL
           AND extract_error IS NULL
           AND raw_deleted_at IS NULL
+          AND (status = 'complete' OR NOT EXISTS (
+                SELECT 1 FROM run_files f
+                WHERE f.run_id = r.id
+                  AND f.recorded_at > now() - make_interval(mins => %s)))
         ORDER BY run_time DESC, model
         LIMIT 1
         """,
-        (models,),
+        (models, QUIET_MINUTES),
     ).fetchone()
+
+
+def old_runs_on_disk(conn: psycopg.Connection, model: str, older_than: datetime) -> int:
+    """How many of a model's runs from before `older_than` still have raw files.
+
+    The GFS backfill uses it to pace itself: these are runs waiting to be
+    extracted and then deleted by cleanup, so a growing number means the
+    backfill is outrunning them and filling the disk.
+    """
+    return conn.execute(
+        """
+        SELECT count(*) FROM runs
+        WHERE model = %s AND run_time < %s AND raw_deleted_at IS NULL
+        """,
+        (model, older_than),
+    ).fetchone()[0]
 
 
 def save_point_values(conn: psycopg.Connection, run_id: int, values: list) -> int:

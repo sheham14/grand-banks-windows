@@ -17,6 +17,7 @@ from ingest.db import (
     get_or_create_run,
     mark_extract_failed,
     next_run_to_extract,
+    record_file,
     save_point_values,
     set_status,
 )
@@ -106,6 +107,36 @@ def test_picks_newest_finished_unextracted_run(conn):
 
 def test_incomplete_runs_are_extracted_too(conn):
     run_id = _run(conn, status="incomplete")
+    assert next_run_to_extract(conn, MODELS)[0] == run_id
+
+
+def _file_recorded(conn, run_id, minutes_ago):
+    """Record one file for the run, as if our scan saw it `minutes_ago`."""
+    record_file(conn, run_id, "a_file.grib2", RUN)
+    conn.execute(
+        "UPDATE run_files SET recorded_at = now() - make_interval(mins => %s) WHERE run_id = %s",
+        (minutes_ago, run_id),
+    )
+
+
+def test_incomplete_run_still_receiving_waits(conn):
+    # The GFS backfill case: an old run is "incomplete" as soon as its
+    # first file is recorded. Extracting it now could store half a run.
+    run_id = _run(conn, status="incomplete")
+    _file_recorded(conn, run_id, minutes_ago=1)
+    assert next_run_to_extract(conn, MODELS) is None
+
+
+def test_incomplete_run_quiet_for_30_minutes_is_extracted(conn):
+    run_id = _run(conn, status="incomplete")
+    _file_recorded(conn, run_id, minutes_ago=31)
+    assert next_run_to_extract(conn, MODELS)[0] == run_id
+
+
+def test_complete_run_does_not_wait(conn):
+    # Nothing more is coming, so no reason to delay it.
+    run_id = _run(conn, status="complete")
+    _file_recorded(conn, run_id, minutes_ago=1)
     assert next_run_to_extract(conn, MODELS)[0] == run_id
 
 
